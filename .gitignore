@@ -1,0 +1,25 @@
+# Environment and caches
+.venv/
+__pycache__/
+*.pyc
+# App data, sessions, logs (stay local, backed up by the nightly backup)
+cache/
+logs/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.session
+*.session-journal
+settings.ini
+state.json
+*.log
+*.lnk
+# Binaries and old copies
+bin/
+0.Original/
+00.Original/
+Livros Apagar/
+# Notes that may hold personal data
+z.PW Clean.txt
+*Specification*

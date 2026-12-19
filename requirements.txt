@@ -1,0 +1,14 @@
+PySide6>=6.6.0
+pymupdf>=1.24.0
+pymupdf4llm>=0.0.17
+mobi>=0.3.3
+Pillow>=10.0.0
+pytesseract>=0.3.10
+markdown>=3.5.0
+# rapidocr-onnxruntime 1.4.4 is installed by Setup.bat (it declares Python below 3.13 but works on 3.14)
+onnxruntime>=1.17
+opencv-python>=4.5
+pyclipper
+Shapely
+PyYAML
+six
