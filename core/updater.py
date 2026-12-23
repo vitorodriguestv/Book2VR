@@ -7,7 +7,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -39,8 +41,28 @@ LATIN_DICT_URLS = [
 ]
 
 
-def _ps_quote(s):
-    return "'" + str(s).replace("'", "''") + "'"
+CANCEL = threading.Event()          # set when the window closes: downloads and installers stop
+_MODELS_LOCK = threading.Lock()
+
+
+def _temp_file(suffix):
+    """A new local file name for a download. Never a name that came from the internet."""
+    fd, path = tempfile.mkstemp(prefix="book2vr_", suffix=suffix)
+    os.close(fd)
+    return path
+
+
+def _run_tool(args, timeout):
+    """Run an installer; closing the window ends it. Returns its exit code."""
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    end = time.time() + timeout
+    while p.poll() is None:
+        if CANCEL.is_set() or time.time() > end:
+            p.kill()
+            p.wait()
+            raise InterruptedError("stopped" if CANCEL.is_set() else "took too long")
+        time.sleep(0.2)
+    return p.returncode
 
 
 def _get_json(url, timeout=30):
@@ -50,21 +72,33 @@ def _get_json(url, timeout=30):
 
 
 def download(url, dest, progress=None, label=""):
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise ValueError("only https downloads are allowed")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    tmp = dest + ".part"
+    tmp = f"{dest}.{os.getpid()}-{threading.get_ident()}.part"      # two downloads never share a file
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=240) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        while True:
-            chunk = r.read(256 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if progress:
-                progress(label, done, total)
-    os.replace(tmp, dest)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            if urllib.parse.urlparse(r.geturl()).scheme != "https":
+                raise ValueError("the download was sent to an address without https")
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                if CANCEL.is_set():
+                    raise InterruptedError("stopped")
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(label, done, total)
+        if total and done < total:
+            raise OSError("the download stopped before the end")
+        os.replace(tmp, dest)
+    finally:
+        if os.path.isfile(tmp):
+            os.remove(tmp)
     return dest
 
 
@@ -166,11 +200,8 @@ def ensure_rapidocr(log, force=False):
             py_exe = cand
     log("Installing portable RapidOCR engine into local .venv...")
     try:
-        p = subprocess.run(
-            [py_exe, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "rapidocr-onnxruntime"],
-            capture_output=True, timeout=240, creationflags=NO_WINDOW,
-        )
-        if p.returncode == 0 and rapidocr_available():
+        code = _run_tool([py_exe, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "rapidocr-onnxruntime"], 240)
+        if code == 0 and rapidocr_available():
             log("Portable RapidOCR engine ready.")
             return True
     except Exception as e:
@@ -179,6 +210,11 @@ def ensure_rapidocr(log, force=False):
 
 
 def ensure_latin_ocr_models(log, progress=None, force=False):
+    with _MODELS_LOCK:                  # the tool check and a preview may both ask at the first start
+        return _ensure_latin_ocr_models(log, progress, force)
+
+
+def _ensure_latin_ocr_models(log, progress=None, force=False):
     """Download matched PP-OCRv5 Latin detection + recognition ONNX models & dictionary into bin/ocr/."""
     os.makedirs(paths.OCR_MODELS_DIR, exist_ok=True)
     # Remove any legacy mismatched v0.20/v0.21 files so rec.onnx and dict.txt always match
@@ -243,10 +279,10 @@ def ensure_pandoc(settings, log, progress=None, force=False):
     if not asset:
         log("Could not find Windows x64 Pandoc zip.")
         return False
-    zpath = os.path.join(tempfile.gettempdir(), asset["name"])
+    zpath = _temp_file(".zip")
     log(f"Downloading Pandoc {tag}...")
-    download(asset["browser_download_url"], zpath, progress, f"Pandoc {tag}")
     try:
+        download(asset["browser_download_url"], zpath, progress, f"Pandoc {tag}")
         with zipfile.ZipFile(zpath, "r") as z:
             member = next((m for m in z.namelist() if m.lower().endswith("/pandoc.exe") or m.lower() == "pandoc.exe"), None)
             if not member:
@@ -317,7 +353,7 @@ def ensure_sumatra(log, progress=None, force=False):
         if url in seen:
             continue
         seen.add(url)
-        zpath = os.path.join(tempfile.gettempdir(), os.path.basename(url))
+        zpath = _temp_file(".zip")
         try:
             log(f"Downloading portable SumatraPDF ({os.path.basename(url)})...")
             download(url, zpath, progress, "SumatraPDF")
@@ -357,13 +393,13 @@ def download_calibre_portable(log, progress=None):
     if not asset:
         log("Could not find Calibre Portable installer in latest GitHub release.")
         return None
-    installer = os.path.join(tempfile.gettempdir(), asset["name"])
+    installer = _temp_file("-portable.exe")
     os.makedirs(paths.CALIBRE_DIR, exist_ok=True)
     try:
         log(f"Downloading Calibre Portable {tag} ({asset['name']})... This may take a minute.")
         download(asset["browser_download_url"], installer, progress, f"Calibre {tag}")
         log("Extracting Calibre Portable into bin/calibre/...")
-        subprocess.run([installer, os.path.abspath(paths.CALIBRE_DIR)], timeout=300, creationflags=NO_WINDOW)
+        _run_tool([installer, os.path.abspath(paths.CALIBRE_DIR)], 300)
         found = portable_calibre_exe()
         if found:
             log(f"Calibre Portable {tag} ready at {found}")
@@ -425,13 +461,14 @@ def notify(title, message):
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;"
         "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
         "$x=$t.GetElementsByTagName('text');"
-        f"$x.Item(0).AppendChild($t.CreateTextNode({_ps_quote(title)}))|Out-Null;"
-        f"$x.Item(1).AppendChild($t.CreateTextNode({_ps_quote(message)}))|Out-Null;"
+        f"$x.Item(0).AppendChild($t.CreateTextNode($env:BOOK2VR_TITLE))|Out-Null;"
+        f"$x.Item(1).AppendChild($t.CreateTextNode($env:BOOK2VR_MSG))|Out-Null;"
         "$n=[Windows.UI.Notifications.ToastNotification]::new($t);"
         "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
         "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($n)"
     )
     try:
-        subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], creationflags=NO_WINDOW)
+        subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], creationflags=NO_WINDOW,
+                         env={**os.environ, "BOOK2VR_TITLE": str(title), "BOOK2VR_MSG": str(message)})   # a book title is never part of the command
     except Exception as _e:
         errlog.log("core/updater.py:notify", _e)

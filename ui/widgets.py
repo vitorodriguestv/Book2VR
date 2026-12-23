@@ -333,6 +333,20 @@ class InspectableTextBrowser(QTextBrowser):
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self._element_info = {}
+        self._folder = ""
+
+    def set_folder(self, folder):
+        """Pictures are loaded only from this folder, never from another place a book points to."""
+        self._folder = os.path.normcase(os.path.abspath(folder)) if folder else ""
+
+    def loadResource(self, kind, url):
+        if kind == QTextDocument.ResourceType.ImageResource.value or kind == QTextDocument.ResourceType.ImageResource:
+            path = url.toLocalFile() if url.isLocalFile() else ""
+            if not path or path.startswith(("//", "\\\\")) and not self._folder.startswith("\\\\"):
+                return None
+            if not self._folder or not os.path.normcase(os.path.abspath(path)).startswith(self._folder + os.sep):
+                return None
+        return super().loadResource(kind, url)
 
     def set_element_info(self, info_map):
         self._element_info = dict(info_map or {})

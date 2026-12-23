@@ -1,0 +1,314 @@
+"""Tests for the problems found in the review of 23/12/2026. No network, own temp folder, never the real data.
+Run: .venv\\Scripts\\python.exe tests\\test_fixes.py"""
+import copy
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import warnings
+import zipfile
+
+warnings.filterwarnings("ignore")
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+TMP = tempfile.mkdtemp(prefix="book2vr test-")          # a space on purpose
+from Book2VR.core import paths  # noqa: E402
+
+paths.CACHE = os.path.join(TMP, "cache")
+paths.PREVIEW_CACHE = os.path.join(TMP, "cache", "previews")
+paths.LOGS = os.path.join(TMP, "logs")
+paths.DB_PATH = os.path.join(TMP, "t.db")
+from Book2VR.core import errlog  # noqa: E402
+
+for _n in ("_DIR", "_FILE"):
+    if hasattr(errlog, _n):
+        setattr(errlog, _n, paths.LOGS if _n == "_DIR" else os.path.join(paths.LOGS, "silent-errors.log"))
+from PIL import Image  # noqa: E402
+from PySide6.QtCore import QThread, QUrl  # noqa: E402
+from PySide6.QtGui import QTextDocument  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from Book2VR.core import db, engine, postprocess as pp, updater  # noqa: E402
+from Book2VR.ui import main_window as mw, settings_dialog as sd  # noqa: E402
+
+os.makedirs(paths.PREVIEW_CACHE, exist_ok=True)
+db.AppDatabase.__init__.__defaults__ = (paths.DB_PATH,)
+app = QApplication([])
+mw.MainWindow._startup = lambda self: None
+mw.SumatraPreviewWidget.load_file = lambda self, p: None
+_notify = updater.notify
+updater.notify = lambda *a: None
+QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+QMessageBox.information = staticmethod(lambda *a, **k: None)
+QMessageBox.warning = staticmethod(lambda *a, **k: None)
+
+
+def pump(until, secs=30):
+    end = time.time() + secs
+    while time.time() < end:
+        app.processEvents()
+        if until():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def png(colour, size=(120, 90)):
+    b = io.BytesIO()
+    Image.new("RGB", size, colour).save(b, "PNG")
+    return b.getvalue()
+
+
+def make_pdf(name="a book (1).pdf", pages=5):
+    import fitz
+    path = os.path.join(TMP, name)
+    noise = io.BytesIO()
+    Image.effect_noise((200, 200), 80).convert("RGB").save(noise, "PNG")
+    doc = fitz.open()
+    for n in range(pages):
+        p = doc.new_page()
+        p.insert_text((60, 40), "The Running Header")
+        for i in range(10):
+            p.insert_text((60, 90 + 14 * i), f"Line {i} of page {n} is a normal sentence of the book.")
+        p.insert_image(fitz.Rect(60, 280, 300, 520), stream=noise.getvalue())
+    doc.save(path)
+    return path
+
+
+def make_epub():
+    path = os.path.join(TMP, "two figs.epub")
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="O/c.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        z.writestr("O/c.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="i"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Two Figs</dc:title><dc:creator>A B</dc:creator><dc:identifier id="i">1</dc:identifier><dc:language>en</dc:language></metadata><manifest><item id="a" href="c1/a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="c2/b.xhtml" media-type="application/xhtml+xml"/><item id="p" href="c1/fig 1.png" media-type="image/png"/><item id="q" href="c2/fig 1.png" media-type="image/png"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>')
+        for n, c in ((1, "red"), (2, "blue")):
+            z.writestr(f"O/c{n}/{'ab'[n - 1]}.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>x</title></head><body><h1>Chapter {n}</h1><p>Text {n}</p><p><img src="fig%201.png" alt="Picture {n}"/></p></body></html>')
+            z.writestr(f"O/c{n}/fig 1.png", png(c))
+    return path
+
+
+def opts(**kw):
+    o = copy.deepcopy(db.DEFAULT_OPTIONS)
+    o.update({"ocr_mode": "off", "group_folder": "always"}, **kw)
+    return o
+
+
+def read(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def test_notify_command_has_no_title():
+    seen, real = {}, subprocess.Popen
+    updater.subprocess.Popen = lambda a, **k: seen.update(a=a, k=k)
+    try:
+        _notify("Book2VR", "x\u2019); calc; '")
+    finally:
+        updater.subprocess.Popen = real
+    assert "calc" not in " ".join(seen["a"]) and "calc" in seen["k"]["env"]["BOOK2VR_MSG"]
+
+
+def test_only_https_and_own_temp_names():
+    for bad in ("http://example.invalid/a.zip", "file:///C:/Windows/win.ini"):
+        try:
+            updater.download(bad, os.path.join(TMP, "x"))
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    t = updater._temp_file(".zip")
+    assert os.path.basename(t).startswith("book2vr_")
+    os.remove(t)
+
+
+def test_two_downloads_same_file():
+    body = os.urandom(900_000)
+
+    class R(io.BytesIO):
+        headers = {"Content-Length": str(len(body))}
+        def geturl(self): return "https://x.invalid/a"
+        def read(self, n=-1):
+            time.sleep(0.01)
+            return super().read(n)
+    real = updater.urllib.request.urlopen
+    updater.urllib.request.urlopen = lambda *a, **k: R(body)
+    dest, bad = os.path.join(TMP, "dl", "m.onnx"), []
+
+    def go():
+        try:
+            updater.download("https://x.invalid/a", dest)
+        except Exception as e:
+            bad.append(e)
+    try:
+        ts = [threading.Thread(target=go) for _ in range(3)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+    finally:
+        updater.urllib.request.urlopen = real
+    assert open(dest, "rb").read() == body and os.listdir(os.path.dirname(dest)) == ["m.onnx"], bad
+
+
+def test_file_names():
+    s = pp.sanitize_filename
+    assert s("CON") == "_CON" and s("aux.txt") == "_aux.txt" and s("Console") == "Console"
+    assert s("a" * 119 + " . b") == "a" * 119 and s("Title. ") == "Title" and s("...") == s("")
+
+
+def test_image_links():
+    m = {"my fig (1).png": "my fig (1).png", "b.png": "b.png"}
+    out, refs = pp.rewrite_images('![One](<img/my fig (1).png>) ![Two](img/my fig (1).png "T") ![](b.png){width=3}', m, "attachments", opts())
+    assert len(refs) == 3 and "](" not in out and "{width" not in out, out
+
+
+def test_cleanup_keeps_text():
+    page = "The Header\n\nBody {n}\n\nYes.\n\nmore {n}\n\nend {n}\n\nlast {n}\n\n```\nx = 1\n12\n```\n\nafter {n}\n\ntail {n}\n\n{n}"
+    out = pp.clean_markdown(f"\n\n{pp.PAGE_MARK}\n\n".join(page.replace("{n}", str(n)) for n in range(1, 7)), is_pdf=True)
+    assert "The Header" not in out and out.count("Yes.") == 6 and out.count("```") == 12 and out.count("x = 1\n12") == 6
+    assert pp.PAGE_MARK not in out and "\n3\n" not in out
+    code = "```\na\n```\n\n```\nb\n```\n\n```\nc\n```\n"
+    assert pp.clean_markdown(code, is_pdf=True) == code
+
+
+def test_columns_keep_every_line():
+    lines = [{"x0": x, "x1": x + 440, "y0": 100 + i * 20, "y1": 115 + i * 20, "text": f"{x}-{i}"} for x in (40, 520) for i in range(8)]
+    lines += [{"x0": 470, "x1": 530, "y0": 300, "y1": 315, "text": "mid"}, {"x0": 440, "x1": 540, "y0": 330, "y1": 345, "text": "mid2"}]
+    got = [l["text"] for l in engine._sort_lines_reading_order(list(lines), 1000)]
+    assert sorted(got) == sorted(l["text"] for l in lines), got
+
+
+def test_pdf_pictures_in_a_folder_with_spaces():
+    out = os.path.join(TMP, "out one")
+    r = engine.convert_document(make_pdf(), out, opts(), {}, log=lambda *_: None)
+    pics = [f for f in os.listdir(r["attach_dir"]) if f != "cover.png"]
+    assert len(pics) == 5 and not [w for w in r["warnings"] if "fallback" in w], (pics, r["warnings"])
+    t = read(r["main_file"])
+    assert all(p in t for p in pics) and "base64" not in t and "The Running Header" not in t and "Line 3 of page 4" in t
+
+
+def test_epub_same_picture_name():
+    out = os.path.join(TMP, "out epub")
+    r = engine.convert_document(make_epub(), out, opts(extract_cover=False), {}, log=lambda *_: None)
+    t = read(r["main_file"])
+    pics = [f for f in os.listdir(r["attach_dir"])]
+    assert len(pics) == 2 and all(p in t for p in pics), (pics, t)
+    first = t[t.index("# Chapter 1"):t.index("# Chapter 2")] if "# Chapter 1" in t else t
+    red = next(p for p in pics if Image.open(os.path.join(r["attach_dir"], p)).convert("RGB").getpixel((5, 5))[0] > 200)
+    assert red in first, first
+
+
+def test_policies():
+    src, out = make_epub(), os.path.join(TMP, "out pol")
+    a = engine.convert_document(src, out, opts(extract_cover=False), {}, log=lambda *_: None)
+    keep = os.path.join(a["attach_dir"], os.listdir(a["attach_dir"])[0])
+    with open(keep, "wb") as f:
+        f.write(png("green"))
+    before = {p: open(p, "rb").read() for p in (keep, a["main_file"], a["report_path"])}
+    s = engine.convert_document(src, out, opts(extract_cover=False, overwrite_policy="skip"), {}, log=lambda *_: None)
+    assert s["skipped"] and s["main_file"] == a["main_file"]
+    b = engine.convert_document(src, out, opts(extract_cover=False, image_format="webp"), {}, log=lambda *_: None)
+    assert b["main_file"] != a["main_file"] and b["attach_dir"] != a["attach_dir"]
+    assert os.path.basename(b["attach_dir"]) in read(b["main_file"])
+    assert all(open(p, "rb").read() == v for p, v in before.items())
+    x = engine.convert_document(src, out + "2", opts(extract_cover=False, split_chapters=True, overwrite_policy="skip"), {}, log=lambda *_: None)
+    n = sorted(os.listdir(x["output_dir"]))
+    y = engine.convert_document(src, out + "2", opts(extract_cover=False, split_chapters=True, overwrite_policy="skip"), {}, log=lambda *_: None)
+    assert not x["skipped"] and y["skipped"] and sorted(os.listdir(x["output_dir"])) == n
+
+
+def test_queue_saved_whole():
+    d = db.AppDatabase(os.path.join(TMP, "q.db"))
+    it = {"id": "1", "path": "a.pdf", "title": "a", "format": "PDF", "status": "done", "output_dir": "O", "result_dir": "O/a"}
+    d.save_queue([it])
+    try:
+        d.save_queue([dict(it, id="2"), {"id": "3"}])
+    except KeyError:
+        pass
+    d.set_kv("x", 1)
+    got = d.load_queue()
+    d.close()
+    assert [g["id"] for g in got] == ["1"] and got[0]["output_dir"] == "O" and got[0]["result_dir"] == "O/a"
+    db.AppDatabase(os.path.join(TMP, "q.db")).close()       # opening again changes nothing
+
+
+def test_backup_import():
+    w = mw.MainWindow()
+    dlg = sd.SettingsDialog(w.settings, w.db, w)
+    dlg.backup_imported.connect(w._on_backup_imported)
+    b = os.path.join(TMP, "b.json")
+    json.dump({"settings": {"parallel": 7, "output_dir": "Z:/new"}, "presets": {"Mine": {"flavor": "gfm"}}}, open(b, "w"))
+    sd.QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (b, ""))
+    fn = next(getattr(dlg, n) for n in dir(dlg) if "import" in n.lower() and callable(getattr(dlg, n)) and n != "backup_imported")
+    fn()
+    assert w.settings["parallel"] == 7 and "Mine" in w.presets
+    w.shutdown(confirm=False)
+    d = db.AppDatabase()
+    assert d.load_settings()["parallel"] == 7 and d.load_settings()["output_dir"] == "Z:/new"
+    d.close()
+
+
+def test_preview_stays_in_its_folder():
+    w = mw.MainWindow()
+    secret = os.path.join(TMP, "secret.png")
+    open(secret, "wb").write(png("red"))
+    att = os.path.join(TMP, "att"); os.makedirs(att)
+    open(os.path.join(att, "ok.png"), "wb").write(png("blue"))
+    html, _ = w._build_obsidian_preview_html(f"![[{secret}]]\n\n![x](<{secret}>)\n\n![[attachments/ok.png]]", att)
+    assert "secret.png" in html and html.count("Missing image") == 2 and "ok.png" in html
+    b = w.obs_browser
+    b.set_folder(att)
+    kind = QTextDocument.ResourceType.ImageResource.value
+    assert b.loadResource(kind, QUrl.fromLocalFile(secret)) is None
+    assert b.loadResource(kind, QUrl("//server/share/a.png")) is None and b.loadResource(kind, QUrl("https://x.invalid/a.png")) is None
+    assert b.loadResource(kind, QUrl.fromLocalFile(os.path.join(att, "ok.png"))) is not None
+    w.shutdown(confirm=False)
+
+
+def test_preview_convert_retry_close():
+    w = mw.MainWindow()
+    src = make_pdf("live.pdf", 3)
+    w.settings["output_dir"] = os.path.join(TMP, "live out")
+    w.settings["queue_paused"] = False
+    w._load_options_into_ui(opts())
+    w._current_preview_path = src
+    w.run_preview()
+    w.run_preview()                                   # the first one is cancelled and must not disturb the second
+    assert pump(lambda: w._preview_data and not w._threads), w.prev_status.text()
+    att = w._preview_data["attach_dir"]
+    assert w._preview_data["trimmed"] and not [f for f in os.listdir(att) if "trim" in f] and len(w._preview_page_cache) == 3
+    w.items = [w.new_item(src, opts())]
+    w.schedule()
+    assert pump(lambda: w.items[0]["status"] in ("done", "error"), 60) and w.items[0]["status"] == "done", w.items[0]["msg"]
+    it = w.items[0]
+    first = it["result_dir"]
+    assert it["output_dir"] == w.settings["output_dir"] and w.history[0]["output_dir"] == first
+    it["status"] = "queued"
+    w.schedule()
+    assert pump(lambda: it["status"] == "done", 60) and it["result_dir"] == first, it["result_dir"]
+    it["status"] = "queued"
+    w.schedule()
+    w.run_preview()
+    assert w.shutdown(confirm=False)
+    assert not [t for t in w._threads if isinstance(t, QThread) and t.isRunning()] or mw._LEFT_RUNNING
+    pump(lambda: False, 0.3)                          # late signals must not touch the closed database
+    d = db.AppDatabase()
+    assert d.load_queue()[0]["status"] == "queued"
+    d.close()
+
+
+if __name__ == "__main__":
+    import traceback
+    ok, tests = 0, [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
+    for n, f in tests:
+        t0 = time.time()
+        try:
+            f()
+            ok += 1
+            print(f"ok   {n} {time.time() - t0:.1f}s")
+        except Exception:
+            print(f"FAIL {n}")
+            traceback.print_exc()
+    print(f"{ok} of {len(tests)} passed")
+    sys.stdout.flush()
+    os._exit(0 if ok == len(tests) else 1)

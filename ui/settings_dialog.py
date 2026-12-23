@@ -26,6 +26,7 @@ def open_folder(path):
 class SettingsDialog(QDialog):
     run_tools_now = Signal()
     download_calibre_now = Signal()
+    backup_imported = Signal()
 
     def __init__(self, settings, db_conn, parent=None):
         super().__init__(parent)
@@ -230,8 +231,17 @@ class SettingsDialog(QDialog):
     def _import_backup(self):
         src, _ = QFileDialog.getOpenFileName(self, "Import Book2VR Backup", "", "JSON (*.json)")
         if src:
-            self.db.import_backup_json(src)
-            QMessageBox.information(self, APP_NAME, "Backup imported. Restart or reopen Settings to see updated values.")
+            try:
+                self.db.import_backup_json(src)
+            except Exception as e:
+                QMessageBox.warning(self, APP_NAME, f"The backup could not be imported: {e}")
+                return
+            fresh = self.db.load_settings()          # the window uses this same dict: change it in place
+            self.settings.clear()
+            self.settings.update(fresh)
+            self.backup_imported.emit()
+            QMessageBox.information(self, APP_NAME, "Backup imported.")
+            self.reject()                            # the fields here still show the old values
 
     def _save(self):
         self.settings.update({

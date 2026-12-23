@@ -7,7 +7,10 @@ import urllib.parse
 from . import errlog
 
 INVALID_FS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-IMG_MD_RE = re.compile(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)(?:\{[^}]*\})?')
+# Target: <in angle brackets>, or plain, with spaces and one pair of brackets inside allowed.
+IMG_MD_RE = re.compile(r'!\[([^\]]*)\]\(\s*(<[^>\n]+>|(?:[^()\n"]|\([^()\n"]*\))+?)(?:\s+"([^"]*)")?\s*\)(?:\{[^}]*\})?')
+PAGE_MARK = "\ue000page\ue000"      # between PDF pages while the text is cleaned; never written to a note
+RESERVED_RE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?=\.|$)", re.I)
 IMG_HTML_RE = re.compile(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\'][^>]*>', re.I)
 ALT_ATTR_RE = re.compile(r'\balt=["\']([^"\']*)["\']', re.I)
 HEADING_RE = re.compile(r'^(#{1,6})\s+(.+?)\s*$', re.MULTILINE)
@@ -22,9 +25,11 @@ GLUED_HEADING_RE = re.compile(
 
 
 def sanitize_filename(name, fallback="Untitled"):
-    name = INVALID_FS_RE.sub("", str(name or "")).strip().strip(".")
-    name = re.sub(r"\s+", " ", name)
-    return name[:120] if name else fallback
+    name = INVALID_FS_RE.sub("", str(name or ""))
+    name = re.sub(r"\s+", " ", name).strip(" .")[:120].strip(" .")
+    if RESERVED_RE.match(name):         # names Windows keeps for itself
+        name = "_" + name
+    return name or fallback
 
 
 def format_book_name(meta, template="{title}", src_format=""):
@@ -65,21 +70,35 @@ def cleanup_pdf_artifacts(md_text):
     for lig, rep in LIGATURES.items():
         text = text.replace(lig, rep)
     text = re.sub(r"([a-zà-öø-ÿ])-\n([a-zà-öø-ÿ])", r"\1\2", text)
-    lines = text.splitlines()
-    counts = collections.Counter(
-        ln.strip() for ln in lines
-        if 3 <= len(ln.strip()) <= 70 and not ln.strip().startswith(("#", "-", "*", ">", "|", "!"))
-    )
-    repeated = {ln for ln, c in counts.items() if c >= 4}
-    cleaned_lines = []
-    for ln in lines:
-        s = ln.strip()
-        if re.fullmatch(r"(?:[-–—]\s*)?(?:page\s+)?\d{1,4}(?:\s*[-–—])?", s, re.I):
-            continue
-        if s in repeated:
-            continue
-        cleaned_lines.append(ln)
-    return "\n".join(cleaned_lines)
+    # Headers and footers: the same short line at the top or bottom of 4 or more pages. The same words inside a page stay.
+    pages = [p.split("\n") for p in text.split(PAGE_MARK)]
+    edges, fenced = [], []
+    for lines in pages:
+        inside, code = False, set()
+        for i, ln in enumerate(lines):
+            mark = ln.lstrip().startswith(("```", "~~~"))
+            if mark or inside:
+                code.add(i)
+            if mark:
+                inside = not inside
+        used = [i for i, ln in enumerate(lines) if ln.strip()]
+        edges.append({
+            i for i in used[:2] + used[-2:]
+            if i not in code and 3 <= len(lines[i].strip()) <= 70 and not lines[i].strip().startswith(("#", "-", "*", ">", "|", "!"))
+        })
+        fenced.append(code)
+    counts = collections.Counter(s for lines, e in zip(pages, edges) for s in {lines[i].strip() for i in e})
+    repeated = {s for s, c in counts.items() if c >= 4}
+    out = []
+    for lines, e, code in zip(pages, edges, fenced):
+        out.append("\n".join(
+            ln for i, ln in enumerate(lines)
+            if i in code or not (
+                re.fullmatch(r"(?:[-–—]\s*)?(?:page\s+)?\d{1,4}(?:\s*[-–—])?", ln.strip(), re.I)
+                or (i in e and ln.strip() in repeated)
+            )
+        ))
+    return "".join(out)
 
 
 def normalize_obsidian_callouts_and_footnotes(md_text):
@@ -142,6 +161,7 @@ def clean_markdown(md_text, is_pdf=False, pdf_cleanup=True, obsidian_callouts=Tr
     text = re.sub(r"(?:^---\s*$\n+){2,}", "---\n\n", text, flags=re.MULTILINE)
     if is_pdf and pdf_cleanup:
         text = cleanup_pdf_artifacts(text)
+    text = text.replace(PAGE_MARK, "")
     if obsidian_callouts:
         text = normalize_obsidian_callouts_and_footnotes(text)
     if auto_link_refs:
@@ -151,7 +171,10 @@ def clean_markdown(md_text, is_pdf=False, pdf_cleanup=True, obsidian_callouts=Tr
 
 
 def _lookup_image(raw_target, image_map):
-    decoded = urllib.parse.unquote(raw_target or "").strip().replace("\\", "/")
+    raw_target = (raw_target or "").strip()
+    if raw_target.startswith("<") and raw_target.endswith(">"):
+        raw_target = raw_target[1:-1]
+    decoded = urllib.parse.unquote(raw_target).strip().replace("\\", "/")
     base = os.path.basename(decoded)
     return (
         image_map.get(raw_target)

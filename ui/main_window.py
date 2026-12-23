@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from Book2VR.core import APP_NAME, db, engine, paths, updater
+from Book2VR.core import APP_NAME, db, engine, paths, postprocess, updater
 from .settings_dialog import SettingsDialog
 from .styles import ERR, OK, WARN, apply_dark_titlebar, build_palette, build_stylesheet
 from .widgets import (
@@ -47,13 +47,16 @@ def open_path(path):
         subprocess.Popen(["xdg-open", path])
 
 
+_LEFT_RUNNING = []      # threads that did not stop in time at closing: Qt must not destroy them
+
+
 class ToolSetupThread(QThread):
     log_msg = Signal(str)
-    finished_tools = Signal()
+    finished_tools = Signal(dict)
 
     def __init__(self, settings, langs, force=False):
         super().__init__()
-        self.settings, self.langs, self.force = settings, langs, force
+        self.settings, self.langs, self.force = copy.deepcopy(settings), langs, force
 
     def run(self):
         try:
@@ -61,7 +64,7 @@ class ToolSetupThread(QThread):
             engine.reset_ocr_cache()
         except Exception as e:
             self.log_msg.emit(f"Tool setup note: {e}")
-        self.finished_tools.emit()
+        self.finished_tools.emit({k: self.settings[k] for k in ("pandoc_tag", "tools_last_checked") if k in self.settings})
 
 
 class CalibreDownloadThread(QThread):
@@ -85,7 +88,10 @@ class InspectThread(QThread):
         self.path = path
 
     def run(self):
-        self.done.emit(engine.inspect_file(self.path))
+        try:
+            self.done.emit(engine.inspect_file(self.path))
+        except Exception as e:
+            errlog.log("ui/main_window.py:InspectThread.run", e)
 
 
 class PreviewThread(QThread):
@@ -98,7 +104,7 @@ class PreviewThread(QThread):
     def __init__(self, req_id, src_path, opts, settings, preview_range, page_cache=None, reuse_dir=None):
         super().__init__()
         self.req_id = req_id
-        self.src_path, self.opts, self.settings, self.preview_range = src_path, opts, settings, preview_range
+        self.src_path, self.opts, self.settings, self.preview_range = src_path, copy.deepcopy(opts), copy.deepcopy(settings), preview_range
         self.page_cache, self.reuse_dir = page_cache, reuse_dir
         self.cancel_ev = threading.Event()
 
@@ -143,7 +149,9 @@ class MainWindow(QMainWindow):
         if standalone:
             apply_dark_titlebar(self)
 
+        updater.CANCEL.clear()
         updater.sweep_preview_cache()
+        self._threads = set()           # every running thread, until Qt says it has finished
 
         self.db = db.AppDatabase()
         self.settings = self.db.load_settings()
@@ -158,7 +166,6 @@ class MainWindow(QMainWindow):
         self._batch_start_ts = None
         self._syncing_ui = False
         self._preview_tmp = self._preview_data = self._preview_thread = self._tools_thread = self._calibre_thread = self._inspect_thread = None
-        self._old_preview_threads = []
         self._preview_req_id = 0
         self._preview_cache_sig = None
         self._preview_page_cache = {}
@@ -503,6 +510,17 @@ class MainWindow(QMainWindow):
         self.splitter.addWidget(left)
         self.splitter.addWidget(right)
         self.splitter.setSizes(self.ui_state.get("splitter", [600, 660]))
+
+    def _launch(self, thread):
+        self._threads.add(thread)
+        thread.finished.connect(lambda t=thread: self._thread_finished(t))
+        thread.start()
+
+    def _thread_finished(self, thread):
+        self._threads.discard(thread)
+        folder = getattr(thread, "drop_dir", "")
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def _active_preview_text_widget(self):
         w = self.prev_tabs.currentWidget()
@@ -1013,9 +1031,10 @@ class MainWindow(QMainWindow):
         self.inspect_lbl.setText("Inspecting file metadata...")
         self._inspect_thread = InspectThread(self.staged[idx]["path"])
         self._inspect_thread.done.connect(self._on_inspect_done)
-        self._inspect_thread.start()
+        self._launch(self._inspect_thread)
 
     def _on_inspect_done(self, info):
+        if self._shut_down: return
         parts = [f"Title: {info['title']}"]
         if info.get("author"): parts.append(f"Author: {info['author']}")
         if info.get("units"):
@@ -1037,10 +1056,9 @@ class MainWindow(QMainWindow):
                     sig.disconnect()
                 except Exception as _e:
                     errlog.log("ui/main_window.py:MainWindow._cancel_active_preview", _e)
-            if old.isRunning():
-                # Keep reference alive until thread exits cleanly so Qt doesn't destroy a running QThread
-                self._old_preview_threads.append(old)
-                old.finished.connect(lambda t=old: self._old_preview_threads.remove(t) if t in self._old_preview_threads else None)
+            if old in self._threads and not old.isFinished() and self._preview_tmp:
+                old.drop_dir = self._preview_tmp       # it may still write there: a new preview starts in a new folder
+                self._preview_tmp, self._preview_page_cache = None, {}
             self._preview_thread = None
 
     def preview_selected(self):
@@ -1117,7 +1135,7 @@ class MainWindow(QMainWindow):
 
         t = PreviewThread(
             req_id, p, opts, self.settings, prange,
-            page_cache=self._preview_page_cache,
+            page_cache=dict(self._preview_page_cache),      # its own copy, taken over only when the preview is shown
             reuse_dir=self._preview_tmp,
         )
         t.log_msg.connect(self._on_preview_log)
@@ -1126,7 +1144,7 @@ class MainWindow(QMainWindow):
         t.failed.connect(self._preview_failed)
         t.cancelled.connect(self._on_preview_cancelled)
         self._preview_thread = t
-        t.start()
+        self._launch(t)
 
     def _on_preview_log(self, req_id, msg):
         if req_id == self._preview_req_id:
@@ -1155,39 +1173,21 @@ class MainWindow(QMainWindow):
     def _resolve_preview_image(self, raw_ref, attach_dir, element_info, raw_tag_kind):
         decoded = urllib.parse.unquote(raw_ref or "").strip()
         base = os.path.basename(decoded.replace("\\", "/"))
-        found = next((c for c in (os.path.join(attach_dir, base), os.path.join(attach_dir, decoded), decoded) if c and os.path.isfile(c)), None)
-        if not found and os.path.isdir(attach_dir):
+        found = None                    # only by name, and only in this book's own folder
+        if base and os.path.isdir(attach_dir):
             low = base.lower()
             for f in os.listdir(attach_dir):
-                if f.lower() == low:
+                if f.lower() == low and os.path.isfile(os.path.join(attach_dir, f)):
                     found = os.path.join(attach_dir, f); break
         if found:
             display_path, dims, size_attrs = found, "", ""
-            try:
-                from PIL import Image, ImageChops
-                with Image.open(found) as im:
-                    iw, ih = im.width, im.height
-                    dims = f" ({iw}x{ih}px)"
-                    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-                        rgba = im.convert("RGBA")
-                        rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba).convert("RGB")
-                    else:
-                        rgb = im.convert("RGB")
-                    diff = ImageChops.difference(rgb, Image.new("RGB", rgb.size, (255, 255, 255))).convert("L")
-                    bbox = diff.point(lambda v: 255 if v > 12 else 0).getbbox()
-                    if bbox and (bbox[3] - bbox[1]) < ih - 16:
-                        pad = 6
-                        trimmed = rgb.crop((max(0, bbox[0] - pad), max(0, bbox[1] - pad), min(iw, bbox[2] + pad), min(ih, bbox[3] + pad)))
-                        trim_path = found + ".preview_trim.png"
-                        trimmed.save(trim_path, "PNG")
-                        display_path = trim_path
-                        iw, ih = trimmed.width, trimmed.height
-                    pane_w = max(520, self.obs_browser.viewport().width() - 44)
-                    scale = min(1.0, pane_w / max(1, iw))
-                    sw, sh = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
-                    size_attrs = f' width="{sw}" height="{sh}"'
-            except Exception as _e:
-                errlog.log("ui/main_window.py:MainWindow._resolve_preview_image", _e)
+            ready = ((self._preview_data or {}).get("trimmed") or {}).get(os.path.normcase(found))
+            if ready:
+                display_path, iw, ih, real_w, real_h = ready
+                dims = f" ({real_w}x{real_h}px)"
+                pane_w = max(520, self.obs_browser.viewport().width() - 44)
+                scale = min(1.0, pane_w / max(1, iw))
+                size_attrs = f' width="{max(1, int(round(iw * scale)))}" height="{max(1, int(round(ih * scale)))}"'
             url = QUrl.fromLocalFile(os.path.abspath(display_path)).toString()
             element_info[url] = f"Element: Image ({raw_tag_kind})\nFile: {os.path.basename(found)}{dims}\nStatus: Loaded OK\nPath: {found}"
             return f'<div style="line-height:100%; margin:4px 0 2px 0;"><img src="{url}"{size_attrs} /></div>'
@@ -1205,7 +1205,7 @@ class MainWindow(QMainWindow):
             fm_html = f"<div style='background:#f8f7fc;border:1px solid #d8d4e8;border-radius:6px;padding:10px 12px;margin-bottom:12px;'><div style='color:#374151;font-size:9pt;margin-bottom:4px;'><b>PROPERTIES (YAML Frontmatter)</b></div><table>{''.join(rows)}</table></div>"
 
         text = re.sub(r"!\[\[(.+?)\]\]", lambda m: self._resolve_preview_image(m.group(1), attach_dir, element_info, "Obsidian wikilink"), text)
-        text = re.sub(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)', lambda m: self._resolve_preview_image(m.group(2), attach_dir, element_info, f"Markdown image alt='{m.group(1)}'"), text)
+        text = postprocess.IMG_MD_RE.sub(lambda m: self._resolve_preview_image(m.group(2), attach_dir, element_info, f"Markdown image alt='{html_lib.escape(m.group(1))}'"), text)
         text = re.sub(r'<img\s+[^>]*src=["\']([^"\']+)["\'][^>]*>', lambda m: self._resolve_preview_image(m.group(1), attach_dir, element_info, "Raw HTML <img>"), text, flags=re.IGNORECASE)
 
         def _wiki_link(m):
@@ -1240,9 +1240,11 @@ class MainWindow(QMainWindow):
         return f"<html><head><style>{css}</style></head><body>{fm_html}{html_body}</body></html>", element_info
 
     def _render_preview(self, req_id, res):
-        if req_id != self._preview_req_id:
+        if req_id != self._preview_req_id or self._shut_down:
             return
         new_tmp = res.get("temp_dir")
+        if self._preview_thread is not None and self._preview_thread.req_id == req_id:
+            self._preview_page_cache = self._preview_thread.page_cache
         if self._preview_tmp and self._preview_tmp != new_tmp and os.path.isdir(self._preview_tmp):
             shutil.rmtree(self._preview_tmp, ignore_errors=True)
         self._preview_tmp, self._preview_data = new_tmp, res
@@ -1263,8 +1265,7 @@ class MainWindow(QMainWindow):
         self.rep_edit.setPlainText(res["report_md"])
 
         attach_dir = res.get("attach_dir", "")
-        if os.path.isdir(attach_dir):
-            self.obs_browser.setSearchPaths([attach_dir])
+        self.obs_browser.set_folder(new_tmp)
 
         obs_html, obs_info = self._build_obsidian_preview_html(res["markdown"], attach_dir)
         self.obs_browser.set_element_info(obs_info)
@@ -1355,6 +1356,7 @@ class MainWindow(QMainWindow):
     def schedule(self):
         if self.settings.get("queue_paused", False):
             self.refresh_queue(); self._update_taskbar_title(); return
+        if self._shut_down: return
         limit = max(1, int(self.settings.get("parallel", 2)))
         started_any = False
         for it in self.items:
@@ -1366,11 +1368,11 @@ class MainWindow(QMainWindow):
 
     def _start_item(self, it):
         it["status"], it["progress"], it["msg"] = "converting", 5, "Starting..."
-        w = engine.ConvertWorker(it["id"], it["path"], it["output_dir"], it["opts"], self.settings, selected_chapters=it.get("selected_chapters"))
+        w = engine.ConvertWorker(it["id"], it["path"], it["output_dir"], copy.deepcopy(it["opts"]), copy.deepcopy(self.settings), selected_chapters=it.get("selected_chapters"))
         w.progress.connect(self._on_progress)
         w.log_msg.connect(lambda _id, m: self.log(f"[{it['title']}] {m}"))
         w.finished_ok.connect(self._on_done); w.failed.connect(self._on_failed); w.cancelled.connect(self._on_cancelled)
-        self.workers[it["id"]] = w; w.start()
+        self.workers[it["id"]] = w; self._launch(w)
         self.log(f"Converting {os.path.basename(it['path'])} ({it['format']})...")
 
     def _find_idx(self, iid):
@@ -1389,22 +1391,24 @@ class MainWindow(QMainWindow):
             self._update_taskbar_title()
 
     def _on_done(self, iid, res):
+        if self._shut_down: return
         self.workers.pop(iid, None); _, it = self._find_idx(iid)
         if it:
             it.update({
                 "status": "done", "progress": 100, "main_file": res.get("main_file", ""),
-                "output_dir": res.get("output_dir", it["output_dir"]), "attach_dir": res.get("attach_dir", ""),
+                "result_dir": res.get("output_dir", ""), "attach_dir": res.get("attach_dir", ""),
                 "report_md": res.get("report_md", ""), "manifest_path": res.get("manifest_path", ""),
                 "warnings": res.get("warnings", []),
                 "msg": "Skipped (exists)" if res.get("skipped") else f"Done ({len(res.get('files', []))} file(s))",
             })
-            self.log(f"Finished {it['title']} -> {it['main_file'] or it['output_dir']}")
+            self.log(f"Finished {it['title']} -> {it['main_file'] or it['result_dir']}")
             self.db.add_history(it); self.history = self.db.load_history(); self.refresh_history(); self.db.save_queue(self.items)
             if not self.workers and self.settings.get("notify", True):
                 updater.notify(APP_NAME, f"Finished converting {it['title']}.")
         self.schedule()
 
     def _on_failed(self, iid, err):
+        if self._shut_down: return
         self.workers.pop(iid, None); _, it = self._find_idx(iid)
         if it:
             if self.settings.get("auto_retry_failed", True) and it.get("retries", 0) < 1 and not self.settings.get("queue_paused", False):
@@ -1419,6 +1423,7 @@ class MainWindow(QMainWindow):
         self.schedule()
 
     def _on_cancelled(self, iid):
+        if self._shut_down: return
         self.workers.pop(iid, None); _, it = self._find_idx(iid)
         if it: it["status"], it["msg"] = "cancelled", "Cancelled"; self.db.save_queue(self.items)
         self.schedule()
@@ -1482,7 +1487,7 @@ class MainWindow(QMainWindow):
             if it.get("main_file"): open_path(it["main_file"]); break
 
     def q_open_folder(self):
-        for it in self._selected_q_items(): open_path(it.get("output_dir")); break
+        for it in self._selected_q_items(): open_path(it.get("result_dir") or it.get("output_dir")); break
 
     def q_view_report(self):
         for it in self._selected_q_items():
@@ -1561,17 +1566,26 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.settings, self.db, self)
         dlg.run_tools_now.connect(lambda: self._run_tools(force=True))
         dlg.download_calibre_now.connect(self._download_calibre)
+        dlg.backup_imported.connect(self._on_backup_imported)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.db.save_settings(self.settings); self._refresh_output_dest_combo(); self.set_status("Settings saved.")
+
+    def _on_backup_imported(self):
+        self._opt_save_timer.stop()
+        self.presets = self.db.load_presets()
+        self._refresh_preset_combos()
+        self._load_options_into_ui(self.settings["options"])
+        self._refresh_output_dest_combo(); self._update_pause_btn()
 
     def _download_calibre(self):
         if self._calibre_thread and self._calibre_thread.isRunning(): return
         self.set_status("Downloading Calibre Portable into bin/calibre/ (check Log tab for progress)...")
         self._calibre_thread = CalibreDownloadThread()
         self._calibre_thread.log_msg.connect(self.log); self._calibre_thread.finished_calibre.connect(self._on_calibre_done)
-        self._calibre_thread.start()
+        self._launch(self._calibre_thread)
 
     def _on_calibre_done(self, found_path):
+        if self._shut_down: return
         if found_path:
             self.settings["calibre_path"] = found_path; self.db.save_settings(self.settings)
             self.set_status(f"Calibre Portable ready: {found_path}")
@@ -1605,9 +1619,11 @@ class MainWindow(QMainWindow):
         self.set_status("Checking portable tools (Pandoc, SumatraPDF & RapidOCR Latin PP-OCRv5)...")
         self._tools_thread = ToolSetupThread(self.settings, self.ed_ocr_langs.text().strip() or "eng+por", force=force)
         self._tools_thread.log_msg.connect(self.log); self._tools_thread.finished_tools.connect(self._on_tools_done)
-        self._tools_thread.start()
+        self._launch(self._tools_thread)
 
-    def _on_tools_done(self):
+    def _on_tools_done(self, found):
+        if self._shut_down: return
+        self.settings.update(found)
         self.db.save_settings(self.settings)
         self.set_status("Portable tools ready (Pandoc, SumatraPDF & RapidOCR Latin PP-OCRv5).")
         p = getattr(self, "_current_preview_path", "")
@@ -1639,10 +1655,16 @@ class MainWindow(QMainWindow):
         if self.workers:
             if confirm and QMessageBox.question(self, APP_NAME, "Conversions are running. Stop them and quit?") != QMessageBox.StandardButton.Yes:
                 return False
-            for w in list(self.workers.values()): w.stop(); w.wait(1500)
+            for w in list(self.workers.values()): w.stop()
             for it in self.items:
                 if it["status"] == "converting": it["status"] = "queued"
+        self._opt_save_timer.stop()
         self._cancel_active_preview()
+        updater.CANCEL.set()
+        end = time.time() + 12              # all of them together
+        for t in list(self._threads):
+            if not t.wait(max(1, int((end - time.time()) * 1000))):
+                _LEFT_RUNNING.append(t)
         self.sumatra_view.stop_reader()
         if self._preview_tmp and os.path.isdir(self._preview_tmp):
             shutil.rmtree(self._preview_tmp, ignore_errors=True)

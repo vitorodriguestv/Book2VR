@@ -4,6 +4,8 @@
 - Cancellable preview pipeline + concise PDF/OCR logging
 - Smart shaded-page figure detector, header/footer crop, two-column reading order, and responsive cancellation.
 """
+import base64
+import hashlib
 import io
 import os
 import re
@@ -375,7 +377,7 @@ def _collect_media_files(source_dirs, dest_attach_dir):
     if isinstance(source_dirs, str):
         source_dirs = [source_dirs]
     os.makedirs(dest_attach_dir, exist_ok=True)
-    used, count = set(), 0
+    used, count, copies = set(), 0, {}
     for media_dir in source_dirs:
         if not media_dir or not os.path.isdir(media_dir):
             continue
@@ -385,17 +387,25 @@ def _collect_media_files(source_dirs, dest_attach_dir):
                     continue
                 src = os.path.join(root, f)
                 rel_from_media = os.path.relpath(src, media_dir).replace("\\", "/")
-                if f.lower() in image_map:
+                src_key = os.path.abspath(src).replace("\\", "/")
+                with open(src, "rb") as fh:
+                    same = (f.lower(), hashlib.sha256(fh.read()).hexdigest())
+                if same in copies:                      # the same picture again, from another folder
+                    image_map[src.replace("\\", "/")] = image_map[src_key] = copies[same]
+                    image_map.setdefault(rel_from_media, copies[same])
                     continue
-                clean_name = postprocess.sanitize_filename(f, fallback=f"img_{count+1}.png")
-                base, ext = os.path.splitext(clean_name)
-                cand, n = clean_name, 1
+                stem, ext = os.path.splitext(f)
+                base = postprocess.sanitize_filename(stem, fallback=f"img_{count+1}")
+                ext = postprocess.INVALID_FS_RE.sub("", ext)
+                cand, n = base + ext, 1
                 while cand.lower() in used:
                     cand = f"{base}_{n}{ext}"
                     n += 1
                 used.add(cand.lower())
                 shutil.copy2(src, os.path.join(dest_attach_dir, cand))
-                image_map[f] = image_map[f.lower()] = image_map[rel_from_media] = image_map[src.replace("\\", "/")] = cand
+                copies[same] = image_map[src.replace("\\", "/")] = image_map[src_key] = cand
+                for short in (rel_from_media, f, f.lower()):   # two chapters may both have a "fig1.png": the full path decides
+                    image_map.setdefault(short, cand)
                 count += 1
     return image_map, count
 
@@ -584,9 +594,12 @@ def _sort_lines_reading_order(lines, page_w):
         lines.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
         return lines
     mid = page_w * 0.5
-    left = [l for l in lines if l["x1"] < mid + page_w * 0.04]
-    right = [l for l in lines if l["x0"] > mid - page_w * 0.04]
-    crossing = [l for l in lines if l["x0"] < mid - page_w * 0.05 and l["x1"] > mid + page_w * 0.05]
+    left, right, crossing = [], [], []          # every line goes to exactly one group
+    for l in lines:
+        if l["x0"] < mid - page_w * 0.05 and l["x1"] > mid + page_w * 0.05:
+            crossing.append(l)
+        else:
+            (left if (l["x0"] + l["x1"]) / 2 < mid else right).append(l)
     if len(left) >= 4 and len(right) >= 4 and len(crossing) <= len(lines) * 0.15:
         left.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
         right.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
@@ -731,9 +744,36 @@ def _extract_pdf_tables_md(page):
         return ""
 
 
+_EMBEDDED_RE = re.compile(r"\(data:image/([a-z+]+);base64,([A-Za-z0-9+/=\s]+)\)")
+
+
+def _pdf_page_markdown(doc, idx, opts, attach_dir, name):
+    """One page as Markdown. The library gives the pictures inside the text and we save them: when it saves them itself
+    it changes the spaces in the folder's path, fails, and the page loses its pictures and layout."""
+    import pymupdf4llm
+    extract = opts.get("extract_images", True)
+    args = {"pages": [idx], "write_images": False, "embed_images": extract, "image_format": "png", "dpi": 150, "show_progress": False}
+    if opts.get("ocr_mode") == "off":
+        args["use_ocr"] = False
+    try:
+        md = pymupdf4llm.to_markdown(doc, **args)
+    except TypeError:                                  # its own OCR fails on a picture without any text
+        md = pymupdf4llm.to_markdown(doc, **{**args, "use_ocr": False})
+    n = 0
+
+    def _save(m):
+        nonlocal n
+        n += 1
+        fname = f"{name}-{idx + 1:04d}-{n:02d}.{'jpg' if m.group(1) in ('jpeg', 'jpg') else 'png'}"
+        with open(os.path.join(attach_dir, fname), "wb") as f:
+            f.write(base64.b64decode(m.group(2)))
+        return f"({fname})"
+    return _EMBEDDED_RE.sub(_save, md)
+
+
 def _convert_pdf(src_path, opts, attach_dir, log, progress_cb=None, cancel_ev=None, page_range=None, page_cache=None):
     import fitz
-    import pymupdf4llm
+    img_name = re.sub(r"[\s()\[\]#^|]+", "-", postprocess.sanitize_filename(os.path.splitext(os.path.basename(src_path))[0]))[:60].strip("-") or "book"
     warnings, image_map, img_count, ocr_pages = [], {}, 0, 0
     ocr_engine_used = ""
     conf_scores = []
@@ -820,7 +860,7 @@ def _convert_pdf(src_path, opts, attach_dir, log, progress_cb=None, cancel_ev=No
                 if is_scanned:
                     p_warns.append(f"Page {page_no}: appears to be scanned/image-only (OCR is off).")
                 try:
-                    page_md = pymupdf4llm.to_markdown(doc, pages=[idx], write_images=extract_imgs, image_path=attach_dir if extract_imgs else "", image_format="png", dpi=150, show_progress=False)
+                    page_md = _pdf_page_markdown(doc, idx, opts, attach_dir, img_name)
                 except Exception as e:
                     p_warns.append(f"Page {page_no}: layout parser fallback ({e}).")
                     tbl_md = _extract_pdf_tables_md(page)
@@ -842,7 +882,7 @@ def _convert_pdf(src_path, opts, attach_dir, log, progress_cb=None, cancel_ev=No
                 if f.lower().endswith(IMG_EXTS):
                     image_map[f] = image_map[f.lower()] = f
                     img_count += 1
-    md = "\n\n".join(c for c in chunks if c)
+    md = f"\n\n{postprocess.PAGE_MARK}\n\n".join(c for c in chunks if c)
     if page_range and (p_start > 1 or p_end < total):
         md += f"\n\n*[Preview showing pages {p_start}–{p_end} of {total}]*\n"
     engine_label = f"PyMuPDF4LLM + {ocr_engine_used}" if ocr_pages else "PyMuPDF4LLM"
@@ -856,7 +896,7 @@ def _convert_pdf(src_path, opts, attach_dir, log, progress_cb=None, cancel_ev=No
     return md, meta, image_map, stats, warnings
 
 
-def convert_document(src_path, output_dir, opts, settings, log=print, progress_cb=None, cancel_ev=None, preview_range=None, selected_chapters=None, page_cache=None):
+def convert_document(src_path, output_dir, opts, settings, log=print, progress_cb=None, cancel_ev=None, preview_range=None, selected_chapters=None, page_cache=None, preview=False):
     if cancel_ev and cancel_ev.is_set():
         raise InterruptedError("Cancelled by user")
     ext = os.path.splitext(src_path)[1].lower()
@@ -872,9 +912,27 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
     group_mode, split = opts.get("group_folder", "auto"), bool(opts.get("split_chapters", False))
     use_book_dir = (group_mode == "always") or (group_mode == "auto" and (split or opts.get("claude_manifest") or opts.get("save_report")))
     target_dir = os.path.join(output_dir, book_slug) if use_book_dir else output_dir
+    policy = opts.get("overwrite_policy", "suffix")
+    single = os.path.join(target_dir, f"{book_slug}.md")
+    if policy == "skip" and not split and not preview and os.path.exists(single):
+        note = f"Skipped existing file (overwrite protection): {single}"
+        log(note)
+        return {
+            "main_file": single, "files": [], "output_dir": target_dir, "attach_dir": "", "markdown": "", "report_md": "", "report_path": "",
+            "manifest_path": "", "warnings": [note], "meta": info, "stats": {"format": info["format"], "output_files": 0}, "skipped": True,
+            "detected_chapters": [],
+        }
     os.makedirs(target_dir, exist_ok=True)
     attach_base = opts.get("attachments_folder", "attachments").strip() or "attachments"
     attach_rel = f"{attach_base}/{book_slug}" if not use_book_dir else attach_base
+    own_attach = False
+    has_notes = any(f.lower().endswith(".md") for f in os.listdir(target_dir)) if use_book_dir else os.path.exists(single)
+    if policy != "overwrite" and not preview and has_notes:           # an earlier conversion keeps its pictures: this one gets a new folder
+        base_rel, n = attach_rel, 0
+        while os.path.isdir(os.path.join(target_dir, attach_rel)) and os.listdir(os.path.join(target_dir, attach_rel)):
+            n += 1
+            attach_rel = f"{base_rel} ({n})"
+        own_attach = not os.path.isdir(os.path.join(target_dir, attach_rel))
     attach_abs = os.path.join(target_dir, attach_rel)
     if progress_cb:
         progress_cb(10, "Extracting content...")
@@ -901,7 +959,7 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
             image_map[cover_file] = cover_file
             cover_rel = f"{attach_rel}/{cover_file}".replace("\\", "/").lstrip("/")
 
-    if opts.get("extract_images", True):
+    if opts.get("extract_images", True) and not preview:     # a preview keeps the originals: its saved pages point to them
         image_map = _optimize_extracted_images(attach_abs, image_map, opts)
         if cover_rel:
             cb = os.path.basename(cover_rel)
@@ -931,7 +989,7 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
 
     final_single_md = frontmatter + cover_embed + toc + body
     detected_chapters = postprocess.split_into_chapters(body, meta.get("title") or book_slug)
-    written_files, skipped, policy = [], False, opts.get("overwrite_policy", "suffix")
+    written_files, skipped = [], False
     if split:
         chapters = postprocess.split_into_chapters(body, meta.get("title") or book_slug, selected_chapters=selected_chapters)
         if chapters:
@@ -969,14 +1027,21 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
     report_md = postprocess.build_conversion_report(src_path, meta, stats, warnings)
     report_path = ""
     if opts.get("save_report", True) and not preview_range:
-        report_path, _ = postprocess.resolve_output_path(os.path.join(target_dir, f"{book_slug}_conversion_report.md"), policy)
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write(report_md)
+        report_path, keep = postprocess.resolve_output_path(os.path.join(target_dir, f"{book_slug}_conversion_report.md"), policy)
+        if not keep:
+            with open(report_path, "w", encoding="utf-8") as f:
+                f.write(report_md)
     manifest_path = ""
     if opts.get("claude_manifest", False) and referenced_images and not preview_range:
-        manifest_path, _ = postprocess.resolve_output_path(os.path.join(target_dir, f"{book_slug}_claude_image_tasks.md"), policy)
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            f.write(postprocess.build_claude_manifest(meta.get("title") or book_slug, body, referenced_images, attach_abs))
+        manifest_path, keep = postprocess.resolve_output_path(os.path.join(target_dir, f"{book_slug}_claude_image_tasks.md"), policy)
+        if not keep:
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                f.write(postprocess.build_claude_manifest(meta.get("title") or book_slug, body, referenced_images, attach_abs))
+    if split and not written_files:
+        skipped = True
+        warnings.append(f"Skipped existing files (overwrite protection): {target_dir}")
+    if own_attach and not written_files:                # every file was already there: no loose pictures left behind
+        shutil.rmtree(attach_abs, ignore_errors=True)
     if progress_cb:
         progress_cb(100, "Done")
     return {
@@ -993,10 +1058,46 @@ def preview_document(src_path, opts, settings, preview_range=(1, 6), log=lambda 
     tmp_out = reuse_dir if (reuse_dir and os.path.isdir(reuse_dir)) else tempfile.mkdtemp(prefix="preview_", dir=paths.PREVIEW_CACHE)
     res = convert_document(
         src_path, tmp_out, opts, settings, log=log, progress_cb=progress_cb,
-        cancel_ev=cancel_ev, preview_range=preview_range, page_cache=page_cache,
+        cancel_ev=cancel_ev, preview_range=preview_range, page_cache=page_cache, preview=True,
     )
     res["temp_dir"] = tmp_out
+    res["trimmed"] = _trim_preview_images(res, os.path.join(tmp_out, "_trim"), cancel_ev)
     return res
+
+
+def _trim_preview_images(res, trim_dir, cancel_ev=None):
+    """White borders cut for the preview only. {picture path: (path to show, width, height, real width, real height)}"""
+    out, attach = {}, res.get("attach_dir", "")
+    if not os.path.isdir(attach):
+        return out
+    from PIL import Image, ImageChops
+    os.makedirs(trim_dir, exist_ok=True)
+    for fn in os.listdir(attach):
+        if cancel_ev and cancel_ev.is_set():
+            break
+        src = os.path.join(attach, fn)
+        if not fn.lower().endswith(IMG_EXTS) or fn not in res.get("markdown", ""):
+            continue
+        try:
+            with Image.open(src) as im:
+                iw, ih = im.width, im.height
+                show, w, h = src, iw, ih
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba).convert("RGB")
+                else:
+                    rgb = im.convert("RGB")
+            diff = ImageChops.difference(rgb, Image.new("RGB", rgb.size, (255, 255, 255))).convert("L")
+            bbox = diff.point(lambda v: 255 if v > 12 else 0).getbbox()
+            if bbox and (bbox[3] - bbox[1]) < ih - 16:
+                pad = 6
+                cut = rgb.crop((max(0, bbox[0] - pad), max(0, bbox[1] - pad), min(iw, bbox[2] + pad), min(ih, bbox[3] + pad)))
+                show, w, h = os.path.join(trim_dir, fn + ".png"), cut.width, cut.height
+                cut.save(show, "PNG")
+            out[os.path.normcase(src)] = (show, w, h, iw, ih)
+        except Exception as _e:
+            errlog.log("core/engine.py:_trim_preview_images", _e)
+    return out
 
 
 class ConvertWorker(QThread):

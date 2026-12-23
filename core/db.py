@@ -138,6 +138,21 @@ class AppDatabase:
                     time.sleep(0.05 * (attempt + 1))
                 else:
                     raise
+            finally:
+                if self.conn.in_transaction:      # failed half way: nothing stays open for the next write
+                    self.conn.rollback()
+        raise sqlite3.OperationalError("SQLite database busy after retries")
+
+    def _transaction(self, fn):
+        """Run several writes as one: all of them, or none."""
+        for attempt in range(5):
+            try:
+                with self.conn:
+                    return fn()
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e).lower() and "busy" not in str(e).lower():
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         raise sqlite3.OperationalError("SQLite database busy after retries")
 
     def _read(self, sql, params=()):
@@ -174,6 +189,8 @@ class AppDatabase:
             CREATE INDEX IF NOT EXISTS idx_history_src_norm ON history(src_norm);
         """)
         self.conn.commit()
+        if "result_dir" not in {r[1] for r in self._read("PRAGMA table_info(queue_items)")}:
+            self._exec("ALTER TABLE queue_items ADD COLUMN result_dir TEXT DEFAULT ''")
         if not self.get_kv("builtins_seeded"):
             for name, opts in BUILTIN_PRESETS.items():
                 self._exec("INSERT OR IGNORE INTO presets(name, options_json, is_builtin) VALUES (?, ?, 1)",
@@ -252,7 +269,7 @@ class AppDatabase:
                 "id": r["id"], "path": r["path"], "title": r["title"], "format": r["fmt"],
                 "status": status, "progress": r["progress"],
                 "msg": "Queued" if status == "queued" and r["status"] == "converting" else r["msg"],
-                "opts": o, "output_dir": r["output_dir"],
+                "opts": o, "output_dir": r["output_dir"], "result_dir": r["result_dir"] or "",
                 "main_file": r["main_file"], "attach_dir": r["attach_dir"],
                 "report_md": r["report_md"], "manifest_path": r["manifest_path"],
                 "warnings": json.loads(r["warnings_json"] or "[]"),
@@ -262,14 +279,17 @@ class AppDatabase:
         return items
 
     def save_queue(self, items):
+        self._transaction(lambda: self._write_queue(items))
+
+    def _write_queue(self, items):
         self.conn.execute("DELETE FROM queue_items")
         for idx, it in enumerate(items):
             self.conn.execute(
                 """INSERT INTO queue_items(
                     id, sort_order, path, title, fmt, status, progress, msg,
                     opts_json, output_dir, main_file, attach_dir, report_md,
-                    manifest_path, warnings_json, selected_chapters_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    manifest_path, warnings_json, selected_chapters_json, result_dir
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     it["id"], idx, it["path"], it["title"], it["format"], it["status"],
                     int(it.get("progress", 0)), it.get("msg", ""),
@@ -278,9 +298,9 @@ class AppDatabase:
                     it.get("report_md", ""), it.get("manifest_path", ""),
                     json.dumps(it.get("warnings") or [], ensure_ascii=False),
                     json.dumps(it.get("selected_chapters"), ensure_ascii=False),
+                    it.get("result_dir", ""),
                 ),
             )
-        self.conn.commit()
 
     def add_history(self, it):
         now_str = datetime.datetime.now().strftime("%d-%m-%y %H:%M")
@@ -292,7 +312,7 @@ class AppDatabase:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 now_str, it["path"], norm, it["title"], it["format"], it["status"],
-                it.get("main_file", ""), it.get("output_dir", ""), it.get("attach_dir", ""),
+                it.get("main_file", ""), it.get("result_dir") or it.get("output_dir", ""), it.get("attach_dir", ""),
                 it.get("manifest_path", ""), it.get("report_md", ""),
                 json.dumps(it.get("opts") or DEFAULT_OPTIONS, ensure_ascii=False),
             ),
@@ -337,6 +357,8 @@ class AppDatabase:
     def import_backup_json(self, src_path):
         with open(src_path, "r", encoding="utf-8") as f:
             payload = json.load(f)
+        if not isinstance(payload, dict) or not (isinstance(payload.get("settings"), dict) or isinstance(payload.get("presets"), dict)):
+            raise ValueError("this file is not a Book2VR backup")
         if "settings" in payload and isinstance(payload["settings"], dict):
             cur = self.load_settings()
             cur.update(payload["settings"])
