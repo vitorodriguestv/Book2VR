@@ -346,7 +346,8 @@ class InspectableTextBrowser(QTextBrowser):
                 return None
             if not self._folder or not os.path.normcase(os.path.abspath(path)).startswith(self._folder + os.sep):
                 return None
-        return super().loadResource(kind, url)
+            return super().loadResource(kind, url)
+        return None                     # nothing else (style sheets, pages) comes from outside: the preview has its own
 
     def set_element_info(self, info_map):
         self._element_info = dict(info_map or {})

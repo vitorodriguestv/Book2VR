@@ -147,7 +147,52 @@ def test_two_downloads_same_file():
         [t.start() for t in ts]; [t.join() for t in ts]
     finally:
         updater.urllib.request.urlopen = real
-    assert open(dest, "rb").read() == body and os.listdir(os.path.dirname(dest)) == ["m.onnx"], bad
+    assert open(dest, "rb").read() == body and os.listdir(os.path.dirname(dest)) == ["m.onnx"] and not bad, bad
+
+
+def test_closing_stops_the_tool_setup():
+    asked = []
+    real, real_run = updater.urllib.request.urlopen, updater.subprocess.Popen
+    updater.urllib.request.urlopen = lambda *a, **k: (asked.append(1), updater.CANCEL.set(), 1 / 0)
+    updater.subprocess.Popen = lambda *a, **k: asked.append("installer")
+    s = {}
+    try:
+        for f in (lambda: updater.ensure_all_tools(s, [], lambda m: None, force=True),
+                  lambda: updater.ensure_sumatra(lambda m: None, force=True),
+                  lambda: updater.ensure_rapidocr(lambda m: None, force=True)):
+            n = len(asked)
+            try:
+                f()
+            except (InterruptedError, ZeroDivisionError):
+                assert len(asked) <= n + 1 and "installer" not in asked
+                continue
+            raise AssertionError("went on after closing")
+    finally:
+        updater.urllib.request.urlopen, updater.subprocess.Popen = real, real_run
+        updater.CANCEL.clear()
+    assert not s
+
+
+def test_page_breaks_do_not_hide_the_header():
+    page = "The Header\n\nBody {n}\n\nmore {n}\n\nend {n}\n\nlast {n}"
+    parts = [("" if n == 1 else f"\n---\n<!-- Page {n} -->\n\n") + page.replace("{n}", str(n)) for n in range(1, 7)]
+    out = pp.clean_markdown(f"\n\n{pp.PAGE_MARK}\n\n".join(parts), is_pdf=True)
+    assert "The Header" not in out and "<!-- Page 4 -->" in out and "Body 4" in out
+
+
+def test_embedded_example_in_the_text():
+    import pymupdf4llm
+    css = "background: url(data:image/png;base64,iVBORw0KGgo=) and ![x](data:image/png;base64,abc)"
+    pic = f"![p](data:image/png;base64,{engine.base64.b64encode(png('red')).decode()})"
+    d = os.path.join(TMP, "emb"); os.makedirs(d)
+    real = pymupdf4llm.to_markdown
+    try:
+        pymupdf4llm.to_markdown = lambda doc, pages=None, write_images=0, embed_images=0, image_format="", dpi=0, show_progress=0: css + pic
+        assert engine._pdf_page_markdown(None, 0, {"extract_images": False, "ocr_mode": "off"}, os.path.join(d, "none"), "b") == css + pic
+        assert engine._pdf_page_markdown(None, 0, {"ocr_mode": "off"}, d, "b") == css + "![p](b-0001-01.png)"
+    finally:
+        pymupdf4llm.to_markdown = real
+    assert os.listdir(d) == ["b-0001-01.png"]
 
 
 def test_file_names():
@@ -217,6 +262,23 @@ def test_policies():
     assert not x["skipped"] and y["skipped"] and sorted(os.listdir(x["output_dir"])) == n
 
 
+def test_split_book_keeps_its_pictures():
+    src, out = make_epub(), os.path.join(TMP, "out split")
+    o = dict(extract_cover=False, split_chapters=True, group_folder="never")
+    a = engine.convert_document(src, out, opts(**o), {}, log=lambda *_: None)
+    pics = {p: open(os.path.join(a["attach_dir"], p), "rb").read() for p in os.listdir(a["attach_dir"])}
+    b = engine.convert_document(src, out, opts(**o, image_format="webp"), {}, log=lambda *_: None)
+    assert pics and b["attach_dir"] != a["attach_dir"]
+    assert pics == {p: open(os.path.join(a["attach_dir"], p), "rb").read() for p in os.listdir(a["attach_dir"])}
+
+
+def test_trim_finds_names_with_spaces():
+    d = os.path.join(TMP, "trim"); os.makedirs(d)
+    open(os.path.join(d, "fig 1.png"), "wb").write(png("red"))
+    got = engine._trim_preview_images({"attach_dir": d, "markdown": "![](attachments/fig%201.png)"}, os.path.join(TMP, "trim out"))
+    assert len(got) == 1
+
+
 def test_queue_saved_whole():
     d = db.AppDatabase(os.path.join(TMP, "q.db"))
     it = {"id": "1", "path": "a.pdf", "title": "a", "format": "PDF", "status": "done", "output_dir": "O", "result_dir": "O/a"}
@@ -254,12 +316,14 @@ def test_preview_stays_in_its_folder():
     open(secret, "wb").write(png("red"))
     att = os.path.join(TMP, "att"); os.makedirs(att)
     open(os.path.join(att, "ok.png"), "wb").write(png("blue"))
-    html, _ = w._build_obsidian_preview_html(f"![[{secret}]]\n\n![x](<{secret}>)\n\n![[attachments/ok.png]]", att)
-    assert "secret.png" in html and html.count("Missing image") == 2 and "ok.png" in html
+    html, _ = w._build_obsidian_preview_html(f"![[{secret}]]\n\n![x](<{secret}>)\n\n![[attachments/ok.png]]\n\n![y](<attachments/ok.png>)", att)
+    assert html.count("<img") == 2 and "secret.png" in html and html.count("Missing image") == 2 and "ok.png" in html
     b = w.obs_browser
     b.set_folder(att)
     kind = QTextDocument.ResourceType.ImageResource.value
     assert b.loadResource(kind, QUrl.fromLocalFile(secret)) is None
+    css = os.path.join(att, "a.css"); open(css, "w").write("p{}")
+    assert b.loadResource(QTextDocument.ResourceType.StyleSheetResource.value, QUrl.fromLocalFile(css)) is None
     assert b.loadResource(kind, QUrl("//server/share/a.png")) is None and b.loadResource(kind, QUrl("https://x.invalid/a.png")) is None
     assert b.loadResource(kind, QUrl.fromLocalFile(os.path.join(att, "ok.png"))) is not None
     w.shutdown(confirm=False)
@@ -311,4 +375,6 @@ if __name__ == "__main__":
             traceback.print_exc()
     print(f"{ok} of {len(tests)} passed")
     sys.stdout.flush()
-    os._exit(0 if ok == len(tests) else 1)
+    # Ends at once: a normal exit can crash while Windows unloads the OCR and PDF libraries, after every test is done.
+    import ctypes
+    ctypes.windll.kernel32.TerminateProcess(ctypes.c_void_p(-1), 0 if ok == len(tests) else 1)

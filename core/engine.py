@@ -6,6 +6,7 @@
 """
 import base64
 import hashlib
+import inspect
 import io
 import os
 import re
@@ -744,7 +745,7 @@ def _extract_pdf_tables_md(page):
         return ""
 
 
-_EMBEDDED_RE = re.compile(r"\(data:image/([a-z+]+);base64,([A-Za-z0-9+/=\s]+)\)")
+_EMBEDDED_RE = re.compile(r"(!\[[^\]]*\])\(data:image/([a-z+]+);base64,([A-Za-z0-9+/=\s]+)\)")
 
 
 def _pdf_page_markdown(doc, idx, opts, attach_dir, name):
@@ -753,21 +754,31 @@ def _pdf_page_markdown(doc, idx, opts, attach_dir, name):
     import pymupdf4llm
     extract = opts.get("extract_images", True)
     args = {"pages": [idx], "write_images": False, "embed_images": extract, "image_format": "png", "dpi": 150, "show_progress": False}
-    if opts.get("ocr_mode") == "off":
+    params = inspect.signature(pymupdf4llm.to_markdown).parameters
+    has_ocr = "use_ocr" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())      # older versions have none
+    if has_ocr and opts.get("ocr_mode") == "off":
         args["use_ocr"] = False
     try:
         md = pymupdf4llm.to_markdown(doc, **args)
     except TypeError:                                  # its own OCR fails on a picture without any text
+        if not has_ocr or args.get("use_ocr") is False:
+            raise
         md = pymupdf4llm.to_markdown(doc, **{**args, "use_ocr": False})
+    if not extract:
+        return md
     n = 0
 
     def _save(m):
         nonlocal n
+        try:
+            data = base64.b64decode(m.group(3))
+        except ValueError:                             # an example in the book's own text, not a picture
+            return m.group(0)
         n += 1
-        fname = f"{name}-{idx + 1:04d}-{n:02d}.{'jpg' if m.group(1) in ('jpeg', 'jpg') else 'png'}"
+        fname = f"{name}-{idx + 1:04d}-{n:02d}.{'jpg' if m.group(2) in ('jpeg', 'jpg') else 'png'}"
         with open(os.path.join(attach_dir, fname), "wb") as f:
-            f.write(base64.b64decode(m.group(2)))
-        return f"({fname})"
+            f.write(data)
+        return f"{m.group(1)}({fname})"
     return _EMBEDDED_RE.sub(_save, md)
 
 
@@ -926,7 +937,8 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
     attach_base = opts.get("attachments_folder", "attachments").strip() or "attachments"
     attach_rel = f"{attach_base}/{book_slug}" if not use_book_dir else attach_base
     own_attach = False
-    has_notes = any(f.lower().endswith(".md") for f in os.listdir(target_dir)) if use_book_dir else os.path.exists(single)
+    has_notes = any(f.lower().endswith(".md") for f in os.listdir(target_dir)) if use_book_dir else (
+        os.path.exists(single) or os.path.exists(os.path.join(target_dir, f"00 - {book_slug} (Index).md")))
     if policy != "overwrite" and not preview and has_notes:           # an earlier conversion keeps its pictures: this one gets a new folder
         base_rel, n = attach_rel, 0
         while os.path.isdir(os.path.join(target_dir, attach_rel)) and os.listdir(os.path.join(target_dir, attach_rel)):
@@ -1076,7 +1088,8 @@ def _trim_preview_images(res, trim_dir, cancel_ev=None):
         if cancel_ev and cancel_ev.is_set():
             break
         src = os.path.join(attach, fn)
-        if not fn.lower().endswith(IMG_EXTS) or fn not in res.get("markdown", ""):
+        md = res.get("markdown", "")
+        if not fn.lower().endswith(IMG_EXTS) or (fn not in md and fn.replace(" ", "%20") not in md):
             continue
         try:
             with Image.open(src) as im:

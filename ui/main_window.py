@@ -1171,7 +1171,10 @@ class MainWindow(QMainWindow):
         self.prev_status.setText(msg); self.prev_status.setToolTip(msg); self.log(msg)
 
     def _resolve_preview_image(self, raw_ref, attach_dir, element_info, raw_tag_kind):
-        decoded = urllib.parse.unquote(raw_ref or "").strip()
+        raw_ref = (raw_ref or "").strip()
+        if raw_ref.startswith("<") and raw_ref.endswith(">"):
+            raw_ref = raw_ref[1:-1]
+        decoded = urllib.parse.unquote(raw_ref).strip()
         base = os.path.basename(decoded.replace("\\", "/"))
         found = None                    # only by name, and only in this book's own folder
         if base and os.path.isdir(attach_dir):

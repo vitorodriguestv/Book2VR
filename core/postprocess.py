@@ -81,7 +81,8 @@ def cleanup_pdf_artifacts(md_text):
                 code.add(i)
             if mark:
                 inside = not inside
-        used = [i for i, ln in enumerate(lines) if ln.strip()]
+        # The page-break lines we add ourselves are not part of the page.
+        used = [i for i, ln in enumerate(lines) if ln.strip() and not re.fullmatch(r"---|<!--\s*Page\s+\d+\s*-->", ln.strip())]
         edges.append({
             i for i in used[:2] + used[-2:]
             if i not in code and 3 <= len(lines[i].strip()) <= 70 and not lines[i].strip().startswith(("#", "-", "*", ">", "|", "!"))

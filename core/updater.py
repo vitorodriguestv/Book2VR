@@ -52,8 +52,14 @@ def _temp_file(suffix):
     return path
 
 
+def _stop_if_closing():
+    if CANCEL.is_set():
+        raise InterruptedError("stopped")
+
+
 def _run_tool(args, timeout):
     """Run an installer; closing the window ends it. Returns its exit code."""
+    _stop_if_closing()
     p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     end = time.time() + timeout
     while p.poll() is None:
@@ -74,6 +80,7 @@ def _get_json(url, timeout=30):
 def download(url, dest, progress=None, label=""):
     if urllib.parse.urlparse(url).scheme != "https":
         raise ValueError("only https downloads are allowed")
+    _stop_if_closing()
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = f"{dest}.{os.getpid()}-{threading.get_ident()}.part"      # two downloads never share a file
     req = urllib.request.Request(url, headers=UA)
@@ -95,7 +102,14 @@ def download(url, dest, progress=None, label=""):
                     progress(label, done, total)
         if total and done < total:
             raise OSError("the download stopped before the end")
-        os.replace(tmp, dest)
+        for wait in (0.1, 0.3, 0.6, None):              # Windows refuses while another download puts the same file there
+            try:
+                os.replace(tmp, dest)
+                break
+            except PermissionError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
     finally:
         if os.path.isfile(tmp):
             os.remove(tmp)
@@ -205,6 +219,7 @@ def ensure_rapidocr(log, force=False):
             log("Portable RapidOCR engine ready.")
             return True
     except Exception as e:
+        _stop_if_closing()
         log(f"RapidOCR install note: {e}")
     return rapidocr_available()
 
@@ -247,6 +262,7 @@ def _ensure_latin_ocr_models(log, progress=None, force=False):
                             "model update later to get v5.")
                     return True
             except Exception as e:
+                _stop_if_closing()
                 log(f"{label} download note: {e}")
         return os.path.isfile(dest) and os.path.getsize(dest) >= min_bytes
 
@@ -368,6 +384,7 @@ def ensure_sumatra(log, progress=None, force=False):
             log("Portable SumatraPDF ready in bin/sumatrapdf/.")
             return True
         except Exception as e:
+            _stop_if_closing()
             log(f"SumatraPDF download attempt failed ({os.path.basename(url)}): {e}")
         finally:
             try:
@@ -451,6 +468,7 @@ def ensure_all_tools(settings, langs, log, progress=None, force=False):
     ensure_sumatra(log, progress=progress, force=force)
     ensure_rapidocr(log, force=force)
     ensure_latin_ocr_models(log, progress=progress, force=force)
+    _stop_if_closing()
     settings["tools_last_checked"] = time.time()
 
 
