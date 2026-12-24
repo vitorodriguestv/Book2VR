@@ -5,7 +5,7 @@ import os
 import subprocess
 
 from PySide6.QtCore import QByteArray, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QTextDocument
+from PySide6.QtGui import QAction, QGuiApplication, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPlainTextEdit,
@@ -142,6 +142,14 @@ class FindBar(QWidget):
             w.find(q, flags)
 
 
+def is_real_window(hwnd):
+    """SumatraPDF shows an error box of its own when it is given anything else to sit in."""
+    if not hwnd or QGuiApplication.platformName() != "windows":      # offscreen (tests) numbers are not windows
+        return False
+    import ctypes
+    return bool(ctypes.windll.user32.IsWindow(ctypes.c_void_p(hwnd)))
+
+
 class SumatraPreviewWidget(QWidget):
     """Embeds portable SumatraPDF.exe inside a Qt container without popup flash, supporting -page jumps."""
     download_requested = Signal()
@@ -149,6 +157,7 @@ class SumatraPreviewWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._proc = None
+        self._hwnd = 0              # the window the running SumatraPDF sits in
         self._current_file = ""
         self._poll_count = 0
         self._poll_timer = QTimer(self)
@@ -203,6 +212,10 @@ class SumatraPreviewWidget(QWidget):
         self.placeholder.setVisible(False)
         self.host.setVisible(True)
         hwnd = int(self.host.winId())
+        if not is_real_window(hwnd):
+            self._show_placeholder("SumatraPDF cannot be shown here. Use Open in SumatraPDF.", show_dl=False)
+            return
+        self._hwnd = hwnd
         cmd = [exe, "-plugin", str(hwnd), "-appdata", paths.SUMATRA_DIR]
         if page and int(page) > 1:
             cmd += ["-page", str(int(page))]

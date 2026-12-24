@@ -39,6 +39,7 @@ os.makedirs(paths.PREVIEW_CACHE, exist_ok=True)
 db.AppDatabase.__init__.__defaults__ = (paths.DB_PATH,)
 app = QApplication([])
 mw.MainWindow._startup = lambda self: None
+_load_reader = mw.SumatraPreviewWidget.load_file
 mw.SumatraPreviewWidget.load_file = lambda self, p: None
 _notify = updater.notify
 updater.notify = lambda *a: None
@@ -110,6 +111,20 @@ def test_notify_command_has_no_title():
     finally:
         updater.subprocess.Popen = real
     assert "calc" not in " ".join(seen["a"]) and "calc" in seen["k"]["env"]["BOOK2VR_MSG"]
+
+
+def test_reader_needs_a_real_window():
+    from Book2VR.ui import widgets
+    started, real, where = [], subprocess.Popen, updater.sumatra_path
+    widgets.subprocess.Popen = lambda *a, **k: started.append(a)     # a stand-in: nothing may really start
+    updater.sumatra_path = lambda: "SumatraPDF.exe"
+    try:
+        reader = widgets.SumatraPreviewWidget()
+        _load_reader(reader, make_pdf("reader.pdf", pages=1))        # offscreen here: there is no window
+    finally:
+        widgets.subprocess.Popen, updater.sumatra_path = real, where
+    assert not started and reader._proc is None, started
+    assert not widgets.is_real_window(0)
 
 
 def test_only_https_and_own_temp_names():

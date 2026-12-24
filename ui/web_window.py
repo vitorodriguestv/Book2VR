@@ -235,8 +235,9 @@ class WebWindow(mw.MainWindow):
             self._reader_load(path, page)
 
     def _reader_running(self) -> bool:
-        proc = self.sumatra_view._proc
-        return proc is not None and proc.poll() is None
+        reader = self.sumatra_view                   # running, and in the window that is there now
+        proc = reader._proc
+        return proc is not None and proc.poll() is None and reader._hwnd == int(reader.host.winId())
 
     def theme(self) -> str:
         return self.ui_state.get("web_theme") or "light"
