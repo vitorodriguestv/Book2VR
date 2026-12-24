@@ -985,6 +985,7 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
         obsidian_callouts=bool(opts.get("obsidian_callouts", True)) and opts.get("flavor") == "obsidian",
         auto_link_refs=bool(opts.get("auto_link_refs", False)),
     )
+    cleaned = postprocess.apply_corrections(cleaned, (opts.get("corrections_file") or "").strip())
     body, referenced_images = postprocess.rewrite_images(cleaned, image_map, attach_rel, opts)
     frontmatter = postprocess.build_frontmatter(
         meta, src_path, cover_rel_path=cover_rel,

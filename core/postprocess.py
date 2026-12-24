@@ -147,6 +147,27 @@ def auto_link_cross_references(md_text):
     return md_text
 
 
+def load_corrections(path):
+    """Pairs from a text or Markdown file, one "wrong => right" per line. Lines starting with > are ignored."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
+    except (OSError, UnicodeError) as e:
+        errlog.log("core/postprocess.py:load_corrections", e)
+        return []
+    if text.startswith("---"):
+        text = text.split("\n---\n", 1)[-1]
+    found = (re.match(r"^\s*(?:[-*]\s*)?`?(.+?)`?\s*=>\s*`?(.*?)`?\s*$", ln)
+             for ln in text.splitlines() if not ln.lstrip().startswith(">"))
+    return [(m.group(1), m.group(2)) for m in found if m]
+
+
+def apply_corrections(text, path):
+    for wrong, right in (load_corrections(path) if path else []):
+        text = text.replace(wrong, right)
+    return text
+
+
 def clean_markdown(md_text, is_pdf=False, pdf_cleanup=True, obsidian_callouts=True, auto_link_refs=False):
     text = md_text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u00a0", " ").replace("&nbsp;", " ").replace("\u200b", "").replace("\ufeff", "")

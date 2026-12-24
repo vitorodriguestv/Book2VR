@@ -32,6 +32,7 @@ DEFAULT_OPTIONS = {
     "page_range": "",               # optional e.g. "15-305"
     "pdf_page_breaks": False,
     "pdf_cleanup": True,
+    "corrections_file": "",         # "wrong => right" lines, applied to every converted text
     "obsidian_callouts": True,
     "auto_link_refs": False,
     "preserve_math": True,

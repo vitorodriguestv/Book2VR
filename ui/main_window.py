@@ -654,6 +654,9 @@ class MainWindow(QMainWindow):
 
         f_md.addRow(self.chk_images); f_md.addRow(self.chk_cover); f_md.addRow(self.chk_fm)
         f_md.addRow("Custom tags:", self.ed_custom_tags); f_md.addRow("Custom YAML:", self.ed_custom_yaml)
+        self.ed_corrections = QLineEdit()
+        self.ed_corrections.setPlaceholderText('Optional file with lines like "wrong => right", applied to every book')
+        f_md.addRow("Corrections file:", self.ed_corrections)
         for c in (self.chk_toc, self.chk_split, self.chk_callouts, self.chk_autolink, self.chk_math, self.chk_footnotes):
             f_md.addRow(c)
         lay.addWidget(g_md)
@@ -708,7 +711,7 @@ class MainWindow(QMainWindow):
             cb.currentIndexChanged.connect(self._on_opt_widget_changed)
         for sp in (self.sp_img_q, self.sp_img_maxw, self.sp_hf_crop):
             sp.valueChanged.connect(self._on_opt_widget_changed)
-        for ed in (self.ed_attach, self.ed_custom_tags, self.ed_ocr_langs, self.ed_extra_pandoc):
+        for ed in (self.ed_attach, self.ed_custom_tags, self.ed_ocr_langs, self.ed_extra_pandoc, self.ed_corrections):
             ed.textChanged.connect(self._on_opt_widget_changed)
         self.ed_custom_yaml.textChanged.connect(self._on_opt_widget_changed)
         self.tpl_builder.template_changed.connect(self._on_opt_widget_changed)
@@ -807,6 +810,7 @@ class MainWindow(QMainWindow):
             "ocr_mode": self.cb_ocr.currentData(), "ocr_langs": self.ed_ocr_langs.text().strip() or "eng+por",
             "ocr_preprocess": self.chk_ocr_prep.isChecked(), "pdf_header_footer_crop": self.sp_hf_crop.value(),
             "page_range": "", "pdf_cleanup": self.chk_pdf_clean.isChecked(),
+            "corrections_file": self.ed_corrections.text().strip().strip('"'),
             "pdf_page_breaks": self.chk_page_breaks.isChecked(), "overwrite_policy": self.cb_overwrite.currentData(),
             "group_folder": self.cb_group.currentData(), "filename_template": self.tpl_builder.text(),
             "wrap_lines": self.cb_wrap.currentData(), "extra_pandoc_args": self.ed_extra_pandoc.text(),
@@ -834,6 +838,7 @@ class MainWindow(QMainWindow):
             self.chk_scanned_figs.setChecked(bool(o.get("extract_scanned_figures", True)))
             self.chk_fm.setChecked(bool(o["include_frontmatter"]))
             self.ed_custom_tags.setText(o.get("custom_tags", ""))
+            self.ed_corrections.setText(o.get("corrections_file", ""))
             self.ed_custom_yaml.setPlainText(o.get("custom_yaml", ""))
             self.chk_toc.setChecked(bool(o["include_toc"]))
             self.chk_split.setChecked(bool(o["split_chapters"]))
