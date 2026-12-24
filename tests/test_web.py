@@ -180,7 +180,12 @@ assert len(w.items) == 3
 go("History")
 shown("document.querySelectorAll('.tbl tbody tr').length === 3")
 shot("history")
+go("Shelf")
+pump(lambda: False, 0.4)
+assert w.tabs.currentIndex() == 0, "the hidden tabs did not follow the page"
 act("history", what="again", ids=[w.history[0]["id"]])
+shown("document.querySelector('.top h1').textContent === 'Queue'")
+go("History")
 assert len(w.items) == 4
 pump(lambda: not w.workers, 60)
 act("history", what="clear")

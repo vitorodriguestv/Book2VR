@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import sys
+import time
 import webbrowser
 from html.parser import HTMLParser
 
@@ -144,7 +145,7 @@ class _Page(QWebEnginePage):
         return url.isLocalFile() and url.toLocalFile().replace("\\", "/").endswith("/web/index.html")
 
     def javaScriptConsoleMessage(self, level, message, line, source):
-        errlog.log("web/app.js", f"line {line}: {message}")
+        errlog.log(f"web/{source.rsplit('/', 1)[-1] or 'app.js'}:{line}", message)
 
 
 class _View(QWebEngineView):
@@ -230,8 +231,12 @@ class WebWindow(mw.MainWindow):
 
     def _want_reader(self, path, page=None):
         self._reader_file = path
-        if self._reader_on and self.sumatra_view._current_file != path:
+        if self._reader_on and (self.sumatra_view._current_file != path or not self._reader_running()):
             self._reader_load(path, page)
+
+    def _reader_running(self) -> bool:
+        proc = self.sumatra_view._proc
+        return proc is not None and proc.poll() is None
 
     def theme(self) -> str:
         return self.ui_state.get("web_theme") or "light"
@@ -249,8 +254,7 @@ class WebWindow(mw.MainWindow):
 
     def log(self, text):
         super().log(text)
-        lines = self.log_edit.toPlainText().rsplit("\n", 1)
-        self.web_log.append([lines[-1][1:9], text, text.startswith("ERROR") or "failed" in text.lower()])
+        self.web_log.append([time.strftime("%H:%M:%S"), text, text.startswith("ERROR") or "failed" in text.lower()])
 
     def _activate_find_bar(self):
         self._send("find")
@@ -506,8 +510,11 @@ class WebWindow(mw.MainWindow):
         self.open_external_sumatra()
 
     def web_copy(self):
-        self.copy_preview_md()
-        self.toast("Copied the Markdown" if self._preview_data else "There is nothing to copy yet.")
+        if self._preview_data and self._detected == getattr(self, "_current_preview_path", ""):
+            self.copy_preview_md()
+            self.toast("Copied the Markdown")
+        else:
+            self.toast("There is nothing to copy yet.")
 
     def web_find(self, text, back=False):
         flag = QWebEnginePage.FindFlag.FindBackward if back else QWebEnginePage.FindFlag(0)
@@ -541,12 +548,14 @@ class WebWindow(mw.MainWindow):
         if not rect:
             self.sumatra_view.hide()
             return
-        self.sumatra_view.setGeometry(*[int(v) for v in rect])
         self.sumatra_view.show()
+        self.sumatra_view.setGeometry(*[int(v) for v in rect])
         self.sumatra_view.raise_()
         current = getattr(self, "_current_preview_path", "")
-        if current and self.sumatra_view._current_file != current:
+        if current and (self.sumatra_view._current_file != current or not self._reader_running()):
             self._reader_load(current)
+        else:
+            self.sumatra_view._sync_child_geometry()
 
     def web_chapters_ask(self):
         found = (self._preview_data or {}).get("detected_chapters") or []
@@ -715,6 +724,9 @@ class WebWindow(mw.MainWindow):
         self._refresh_output_dest_combo()
 
     def web_page(self, name):
+        self.tabs.blockSignals(True)
+        self.tabs.setCurrentIndex(PAGES.index(name) if name in PAGES else 0)
+        self.tabs.blockSignals(False)
         if name == "settings":
             self._send_tools()
 

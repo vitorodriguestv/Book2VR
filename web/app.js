@@ -96,7 +96,7 @@ const bookPage = ctx => {
     title.textContent = name || "Open book";
     if (!S.current) { wrap.hidden = true; return fill(head, empty("No book is open", "Choose one on the shelf.", btn("Go to the shelf", () => ctx.go("shelf"), { kind:"main-b" }))); }
     wrap.hidden = false;
-    if (changed("bookhead", [S.ocr, S.fm, S.split, S.figs, S.pages, S.full, view, left]) && !typing(head)) {
+    if (!typing(head) && changed("bookhead", [S.ocr, S.fm, S.split, S.figs, S.pages, S.full, view, left])) {
       const pages = input(String(S.pages), { type:"number", min:1, name:"Pages to read", enter:v => act("range", { pages:+v || 1, full:false }) });
       pages.disabled = S.full; pages.onchange = () => act("range", { pages:+pages.value || 1, full:false });
       fill(head, seg([["Page", "Page"], ["SumatraPDF", "SumatraPDF"]], left, v => { left = v; reset("left"); draw(); }, "Left page"),
@@ -121,7 +121,7 @@ const bookPage = ctx => {
       R.scrollTop = 0;
     }
     const total = picture && picture.path === S.current ? picture.total : 0;
-    if (changed("foot", [total, pageNo, left]) && !(foot.contains(document.activeElement) && document.activeElement.type === "range")) {
+    if (!(foot.contains(document.activeElement) && document.activeElement.type === "range") && changed("foot", [total, pageNo, left])) {
       const n = h("span.num.small", total ? `Page ${pageNo} of ${total}` : "");
       fill(foot, left === "Page" && total > 1 && [btn("", () => turn(-1), { icon:"back", name:"Page before" }), n,
           h("input", { type:"range", min:1, max:total, value:pageNo, "aria-label":"Page", oninput:e => { n.textContent = `Page ${e.target.value} of ${total}`; }, onchange:e => { pageNo = +e.target.value; e.target.blur(); reset("left"); draw(); } }),
@@ -147,6 +147,7 @@ function choose(e, page, ids, id) {
   else if (e.ctrlKey) { s.has(id) ? s.delete(id) : s.add(id); anchor[page] = id; }
   else { const only = s.size === 1 && s.has(id); s.clear(); if (!only) s.add(id); anchor[page] = id; }
 }
+const prune = (page, ids) => picked[page].forEach(id => ids.includes(id) || picked[page].delete(id));
 const chosen = (page, id) => { if (!picked[page].has(id)) { picked[page].clear(); picked[page].add(id); } return [...picked[page]]; };
 const report = (where, id) => () => act("report", { where, id });
 function queueMenu(e, x) {
@@ -166,6 +167,7 @@ const queue = ctx => {
     if (changed("qtools", S.paused)) fill(tools, btn(S.paused ? "Continue" : "Pause", queueDo("pause"), { icon:S.paused ? "play" : "pause" }), btn("Start", queueDo("start"), { kind:"main-b" }),
       btn("Stop all", queueDo("stop"), { icon:"stop" }), btn("Retry failed", queueDo("retry_failed"), { icon:"refresh" }), btn("Clear done", queueDo("clear_done")));
     const ids = S.queue.map(x => x.id);
+    prune("queue", ids);
     if (!changed("queue", [S.queue, [...picked.queue]])) return;
     if (!S.queue.length) return fill(list, empty("Nothing is converting", "Choose a book on the shelf.", btn("Go to the shelf", () => ctx.go("shelf"), { kind:"main-b" })));
     fill(list, S.queue.map(x => h("div.item" + (picked.queue.has(x.id) ? ".on" : ""), { draggable:"true", onclick:e => { choose(e, "queue", ids, x.id); draw(); }, ondblclick:queueDo("open", [x.id]), oncontextmenu:e => queueMenu(e, x),
@@ -184,6 +186,7 @@ let hWords = "", hSort = ["", false];
 const history = ctx => {
   const box = h("div"); reset("history");
   draw = () => {
+    prune("history", H.map(x => x.id));
     if (!changed("history", [H, [...picked.history], hWords, hSort])) return;
     let rows = H.filter(x => (x.title + " " + x.out).toLowerCase().includes(hWords));
     const stamp = w => w.replace(/(\d\d)-(\d\d)-(\d\d) (.*)/, "$3$2$1 $4");
@@ -266,7 +269,7 @@ const settingsPage = ctx => {
           field("Try again once if it fails", control(["auto_retry_failed", "Try again once if it fails", "sw"], v.auto_retry_failed, set)),
           field("Windows message at the end", control(["notify", "Windows message at the end", "sw"], v.notify, set))));
     }
-    if (changed("settools", [T, v.update_check_mode, v.update_check_days, P.version]) && !typing(tools)) fill(tools,
+    if (!typing(tools) && changed("settools", [T, v.update_check_mode, v.update_check_days, P.version])) fill(tools,
       h("section", h("h2", "Tools"), field("Check tools", h("div", seg([["interval", "Every few days"], ["every_launch", "At every start"], ["manual", "By hand"]], v.update_check_mode, x => set("update_check_mode", x), "Check tools"))),
         field("Days between checks", control(["update_check_days", "Days between checks", "num", [1, 365]], v.update_check_days, set)),
         field("Found", h("span.soft.pre", { style:"white-space:pre-wrap" }, T ? T.found : "Looking")), field("", h("div.line", btn("Update tools now", cmd("tools")), btn("Open app folder", cmd("app_folder")))),
