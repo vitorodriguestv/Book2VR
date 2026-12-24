@@ -3,6 +3,7 @@ import os
 import sys
 import traceback
 
+from PySide6 import QtWebEngineWidgets  # noqa: F401 - must be imported before the QApplication
 from PySide6.QtCore import QEvent, QObject
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
@@ -47,7 +48,12 @@ def main():
     if os.path.isfile(icon_path):
         app.setWindowIcon(QIcon(icon_path))
 
-    win = MainWindow()
+    if "--classic" in sys.argv:
+        win = MainWindow()
+    else:
+        from Book2VR.ui.web_window import WebWindow, title_bar
+        win = WebWindow()
+        title_bar(win, win.theme() == "dark")
     win.show()
     sys.exit(app.exec())
 

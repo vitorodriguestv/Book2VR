@@ -1212,9 +1212,10 @@ class MainWindow(QMainWindow):
             rows = [f"<tr><td style='color:#6b7280;padding:3px 10px 3px 0;'><b>{html_lib.escape(ln.split(':',1)[0].strip())}</b></td><td style='color:#111827;'>{html_lib.escape(ln.split(':',1)[1].strip())}</td></tr>" for ln in fm_raw.splitlines() if ":" in ln]
             fm_html = f"<div style='background:#f8f7fc;border:1px solid #d8d4e8;border-radius:6px;padding:10px 12px;margin-bottom:12px;'><div style='color:#374151;font-size:9pt;margin-bottom:4px;'><b>PROPERTIES (YAML Frontmatter)</b></div><table>{''.join(rows)}</table></div>"
 
+        # the book's own <img> first: the two below write <img> themselves, and theirs must not be looked up again
+        text = re.sub(r'<img\s+[^>]*src=["\']([^"\']+)["\'][^>]*>', lambda m: self._resolve_preview_image(m.group(1), attach_dir, element_info, "Raw HTML <img>"), text, flags=re.IGNORECASE)
         text = re.sub(r"!\[\[(.+?)\]\]", lambda m: self._resolve_preview_image(m.group(1), attach_dir, element_info, "Obsidian wikilink"), text)
         text = postprocess.IMG_MD_RE.sub(lambda m: self._resolve_preview_image(m.group(2), attach_dir, element_info, f"Markdown image alt='{html_lib.escape(m.group(1))}'"), text)
-        text = re.sub(r'<img\s+[^>]*src=["\']([^"\']+)["\'][^>]*>', lambda m: self._resolve_preview_image(m.group(1), attach_dir, element_info, "Raw HTML <img>"), text, flags=re.IGNORECASE)
 
         def _wiki_link(m):
             inner = m.group(1); label = inner.split("|")[-1]

@@ -17,6 +17,7 @@ Windows, Python 3.14.
 1. Double-click `Launch.bat`. The first run creates a `.venv` and installs the packages (`Setup.bat`).
 2. The portable tools (Pandoc, SumatraPDF, OCR models) are downloaded by the app on first start.
 3. Optional: run `Create_Shortcut.bat` for shortcuts. Problems? Run `Launch_Debug.bat`.
+4. The old window: `Launch_Classic.bat`.
 
 Built with PySide6, PyMuPDF, pymupdf4llm, mobi, Pillow and RapidOCR.
 
