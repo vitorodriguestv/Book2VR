@@ -231,6 +231,40 @@ def test_cleanup_keeps_text():
     assert pp.clean_markdown(code, is_pdf=True) == code
 
 
+def pdf(*pages):
+    return pp.clean_markdown(f"\n\n{pp.PAGE_MARK}\n\n".join(pages), is_pdf=True)
+
+
+def test_paragraph_cut_by_the_page():
+    a = "The company sold its first machine in the spring. Nobody had expected that the"
+    assert pdf(a, "price would hold.\n\nNext one.") == f"{a} price would hold.\n\nNext one.\n"
+    assert pdf(a, "CEO of the bank would come.") == f"{a} CEO of the bank would come.\n"
+    assert pdf(a + " rest of it was found by _inter-_", "_national_ experts.").endswith("found by _international_ experts.\n")
+    out = pdf(a + "\n\n![](x.png)\n\n**Fig. 4.2** The first machine", "price would hold.")
+    assert out == f"{a} price would hold.\n\n![](x.png)\n\n**Fig. 4.2** The first machine\n", out
+    end = "It was sold in the spring. " * 7 + "The buyers were mostly small workshops and family firms"
+    assert pdf(end, "Another firm then bought four more of them, and by the summer the shelves were empty.").count("\n\n") == 0
+
+
+def test_paragraphs_that_must_stay_apart():
+    a = "The company sold its first machine in the spring, before the others could"
+    for b in ("# react to it", "- Apples are sold", "a) first point", "| a | b |", "```\nreact()\n```", "> react", "www.site.pt", "1. first"):
+        assert f"{a}\n\n{b}" in pdf(a + "\n\n" + b), b
+    assert "Contents\n\napples" in pdf("Contents\n\napples")
+    assert "could.\n\nreact" in pdf(a + ".\n\nreact")
+    items = "- the price of the machine in the first of the years\n\n- the price of the paper in the second"
+    assert items in pdf(items)
+
+
+def test_headers_with_the_page_number():
+    pages = [f"**{n}     J. Writer**\n\nText of page {n} is here.\n\nMore words {n}.\n\nLast {n}." for n in range(14, 20)]
+    pages[3] = "Chapter opening text.\n\nMore.\n\nLast.\n\n**17**"
+    out = pdf(*pages)
+    assert "J. Writer" not in out and "17" not in out and "Text of page 18 is here." in out
+    chapters = [f"Chapter {n}\n\nText {n * 7}.\n\nMore.\n\nWords {n}." if n % 2 else "Only text.\n\nMore of it." for n in range(1, 9)]
+    assert pdf(*chapters).count("Chapter") == 4
+
+
 def test_columns_keep_every_line():
     lines = [{"x0": x, "x1": x + 440, "y0": 100 + i * 20, "y1": 115 + i * 20, "text": f"{x}-{i}"} for x in (40, 520) for i in range(8)]
     lines += [{"x0": 470, "x1": 530, "y0": 300, "y1": 315, "text": "mid"}, {"x0": 440, "x1": 540, "y0": 330, "y1": 345, "text": "mid2"}]

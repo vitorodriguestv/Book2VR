@@ -65,6 +65,96 @@ def resolve_output_path(path, policy="suffix"):
         idx += 1
 
 
+def _numbered_headers(pages, fenced):
+    """Headers and footers that carry the page number ("18 J. Backaler", "Chapter 2 19"): the same words on 3 or more
+    pages, with a number that grows exactly as the pages do. "Chapter 1", "Chapter 2" do not, so titles stay."""
+    seen = collections.defaultdict(list)
+    for n, (lines, code) in enumerate(zip(pages, fenced)):
+        used = [i for i, ln in enumerate(lines) if ln.strip() and not re.fullmatch(r"---|<!--\s*Page\s+\d+\s*-->", ln.strip())]
+        for i in set(used[:2] + used[-2:]) - code:
+            ln = re.sub(r"[*_#>`]+", " ", lines[i]).strip()
+            words = " ".join(re.sub(r"\d+", " ", ln).split())
+            if len(ln) > 110 or lines[i].lstrip().startswith(("|", "!")) or len(words.split()) == 1:    # "Day 5", "Card 6"
+                continue
+            for num in {m for m in (re.match(r"\d{1,4}\b", ln), re.search(r"\b\d{1,4}$", ln)) if m}:
+                seen[words, int(num[0]) - n].append((n, i))
+    sure = {key: places for key, places in seen.items() if len({n for n, _ in places}) >= 3}
+    grows = {off for _, off in sure}                         # a page number alone ("**19**") goes when it fits the others
+    return {at for (words, off), places in seen.items() if (words, off) in sure or (not words and off in grows) for at in places}
+
+
+# A line that ends in one of these is never the end of a sentence.
+_OPEN_WORDS = set("""a an the of to in on at by for from with and or but as is are was were be been his her its their your our my this that these those which who
+o os as um uma uns umas de do da dos das em no na nos nas num numa ao à aos às por pelo pela pelos pelas para com sem e ou que se seu sua seus suas é são foi
+este esta esse essa aquele aquela como mais muito entre sobre""".split())
+_NOT_TEXT = re.compile(r"#{1,6}\s|[>|!`~]|[-*+]\s|\d+[.)]\s|---|<|\$\$|\[\^")
+
+# What a page puts between the two halves of a paragraph: a picture, its caption, a rights line, a header with a page number.
+_BETWEEN = re.compile(r"\s*(?:<!-- Start of picture text -->[\s\S]*<!-- End of picture text -->(?:<br>)?|!\[[^\n]*\)|[>*_\s]*(?:©|Copyright\b)[^\n]*|(?=[^\n]{1,250}$)[^\n]*(?:doi\.org|dx\.doi)[^\n]*"
+                      r"|[*_\s]*(?:Fig(?:ure|ura)?|Table|TABLE|Tabela|Quadro|Gráfico)\.?\s*\d[^\n]{0,250}"
+                      r"|(?:#{1,6}\s*)?\*\*(?:\d{1,4}\s[^\n]{1,100}|[^\n]{1,100}\s\d{1,4})\*\*)\s*")
+
+
+def join_pdf_paragraphs(text):
+    """A paragraph cut by the end of a page or column is one paragraph again. What stood in between goes after it."""
+    parts = re.split(r"(\n{2,})", text)
+    out, fence = [], False                                   # blocks: [text, page break before it, is it code]
+    broke = False
+    for part in parts:
+        if not part.strip():
+            continue
+        if part.strip() == PAGE_MARK:
+            broke = True
+            continue
+        marks = sum(ln.lstrip().startswith(("```", "~~~")) for ln in part.split("\n"))
+        out.append([part, broke, fence or marks > 0])
+        fence, broke = fence ^ (marks % 2 == 1), False
+    done = []
+    for block in out:
+        b, page, code = block
+        k = len(done) - 1
+        while k >= 0 and k > len(done) - 4 and not done[k][2] and _BETWEEN.fullmatch(done[k][0]):
+            page, k = page or done[k][1], k - 1
+        if k >= 0 and not code and not done[k][2] and not _BETWEEN.fullmatch(b) and _continues(done[k][0], b, page):
+            done[k][0] = _glue(done[k][0].rstrip(), re.sub(r"^[-*+]\s+", "", b.lstrip()))
+        else:
+            done.append(block)
+    return "\n\n".join(b.strip("\n") for b, _, _ in done)
+
+
+def _continues(a, b, page):
+    a, b = a.strip(), b.strip()
+    dot = re.match(r"[-*+]\s+(?=[a-zà-öø-ÿ])", b)           # a line of the text taken for a list item
+    if dot:
+        last = re.search(r"(\w+)$", a)
+        if not last or not (re.match(r"[-*+]\s+[*_]*[A-ZÀ-Ý]", a) or last[1].lower() in _OPEN_WORDS):
+            return False
+        b = b[dot.end():]
+    if re.match(r"#{1,6}\s|[>|!`~]|---|<|\$\$", a) or _NOT_TEXT.match(b) or re.match(r"[a-zA-Z]{1,4}[.)]\s|www\.|https?:", b):
+        return False
+    end, start = re.sub(r"[*_\s]+$", "", a), re.sub(r"^[*_\s“\"'(\[]+", "", b)
+    if len(end) < 40 or not start or not re.search(r"[\w,\-–—’)%]$", end) or re.search(r"https?://\S+$|www\.\S+$", end):
+        return False
+    if start[0].islower():
+        return True
+    word = re.search(r"(\w+)$", end)
+    if page and end.endswith(","):
+        return True
+    if word and word[1].lower() in _OPEN_WORDS:              # "when you're the" + "CEO"
+        return True
+    # Only across pages: a sentence that began after a full stop and has no end yet.
+    return bool(page and word and word[1].islower() and len(a) > 200 and re.search(r"[.!?]”?\s+\S", end) and len(b) > 60 and not b.startswith("**"))
+
+
+def _glue(a, b):
+    m, n = re.search(r"([*_]+)$", a), re.match(r"([*_]+)", b)
+    if m and n and m[1] == n[1]:                             # one phrase in italics, cut in two
+        a, b = a[:m.start()], b[n.end():]
+    if re.search(r"[a-zà-öø-ÿ]-$", a) and re.match(r"[a-zà-öø-ÿ]", b):
+        return a[:-1] + b
+    return f"{a} {b}"
+
+
 def cleanup_pdf_artifacts(md_text):
     text = md_text
     for lig, rep in LIGATURES.items():
@@ -90,16 +180,18 @@ def cleanup_pdf_artifacts(md_text):
         fenced.append(code)
     counts = collections.Counter(s for lines, e in zip(pages, edges) for s in {lines[i].strip() for i in e})
     repeated = {s for s, c in counts.items() if c >= 4}
+    numbered = _numbered_headers(pages, fenced)
     out = []
-    for lines, e, code in zip(pages, edges, fenced):
+    for n, (lines, e, code) in enumerate(zip(pages, edges, fenced)):
         out.append("\n".join(
             ln for i, ln in enumerate(lines)
             if i in code or not (
-                re.fullmatch(r"(?:[-–—]\s*)?(?:page\s+)?\d{1,4}(?:\s*[-–—])?", ln.strip(), re.I)
+                (n, i) in numbered
+                or re.fullmatch(r"(?:[-–—]\s*)?(?:page\s+)?\d{1,4}(?:\s*[-–—])?", ln.strip(), re.I)
                 or (i in e and ln.strip() in repeated)
             )
         ))
-    return "".join(out)
+    return PAGE_MARK.join(out)
 
 
 def normalize_obsidian_callouts_and_footnotes(md_text):
@@ -182,7 +274,7 @@ def clean_markdown(md_text, is_pdf=False, pdf_cleanup=True, obsidian_callouts=Tr
     text = re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", text)
     text = re.sub(r"(?:^---\s*$\n+){2,}", "---\n\n", text, flags=re.MULTILINE)
     if is_pdf and pdf_cleanup:
-        text = cleanup_pdf_artifacts(text)
+        text = join_pdf_paragraphs(cleanup_pdf_artifacts(text))
     text = text.replace(PAGE_MARK, "")
     if obsidian_callouts:
         text = normalize_obsidian_callouts_and_footnotes(text)
