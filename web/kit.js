@@ -62,11 +62,12 @@ const K = (() => {
   }
   function menu(ev, items) {
     ev.preventDefault(); ev.stopPropagation(); closeMenu(); const from = document.activeElement;
-    back = h("div.menu", { role:"menu" }, items.map(it => it ? h("button", { role:"menuitem", onclick:() => { closeMenu(); it[1] ? it[1]() : toast(it[0] + ": done"); } }, it[0], it[2] && h("span.soft", it[2])) : h("hr")));
+    back = h("div.menu", { role:"menu", tabindex:"-1" }, items.map(it => it ? h("button", { role:"menuitem", onmousemove:e => mark(e.currentTarget), onclick:() => { closeMenu(); it[1] ? it[1]() : toast(it[0] + ": done"); } }, it[0], it[2] && h("span.soft", it[2])) : h("hr")));
     host().append(back); const r = back.getBoundingClientRect(), t = ev.currentTarget && ev.type === "click" ? ev.currentTarget.getBoundingClientRect() : { left:ev.clientX, bottom:ev.clientY };
     back.style.left = Math.max(8, Math.min(t.left, innerWidth - r.width - 8)) + "px"; back.style.top = Math.max(8, Math.min(t.bottom + 4, innerHeight - r.height - 8)) + "px";
-    const b = back.querySelectorAll("button"); b[0].focus();
-    back.addEventListener("keydown", e => { const i = [...b].indexOf(document.activeElement); if (e.key === "ArrowDown") { e.preventDefault(); b[(i + 1) % b.length].focus(); } if (e.key === "ArrowUp") { e.preventDefault(); b[(i - 1 + b.length) % b.length].focus(); } if (e.key === "Escape") { e.stopPropagation(); closeMenu(); from && from.focus(); } });
+    const b = back.querySelectorAll("button"); const mark = x => { b.forEach(o => o.classList.toggle("at", o === x)); x.focus({ preventScroll:true }); };
+    if (ev.type === "contextmenu") back.focus(); else mark(b[0]);
+    back.addEventListener("keydown", e => { const i = [...b].indexOf(document.activeElement); if (e.key === "ArrowDown") { e.preventDefault(); mark(b[(i + 1) % b.length]); } if (e.key === "ArrowUp") { e.preventDefault(); mark(b[((i < 0 ? 0 : i) - 1 + b.length) % b.length]); } if (e.key === "Escape") { e.stopPropagation(); closeMenu(); from && from.focus(); } });
   }
   const closeMenu = () => { if (back) back.remove(); back = null; }; addEventListener("mousedown", e => { if (back && !back.contains(e.target)) closeMenu(); });
   let toastEl, toastT; function toast(text, undo) { toastEl && toastEl.remove(); clearTimeout(toastT); toastEl = h("div.toast", { role:"status" }, h("span", text), undo && h("button", { onclick:() => { toastEl.remove(); undo(); } }, "Undo")); host().append(toastEl); toastT = setTimeout(() => toastEl.remove(), undo ? 7000 : 2800); }
