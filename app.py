@@ -55,6 +55,8 @@ def main():
         win = WebWindow()
         title_bar(win, win.theme() == "dark")
     win.show()
+    from Book2VR.ui import titleline
+    lines = titleline.start(app, win, "#8f70ff")  # noqa: F841 - the bright line on the title bars (Kit2VR)
     sys.exit(app.exec())
 
 
