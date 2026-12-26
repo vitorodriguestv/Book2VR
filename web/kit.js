@@ -28,7 +28,7 @@ const K = (() => {
   const seg = (opts, value, fn, name) => { const box = h("div.seg", { role:"group", "aria-label":name }); opts.forEach(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; const b = h("button", { type:"button", "aria-pressed":String(v === value), onclick:() => { [...box.children].forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); }); fn && fn(v); } }, t); if (v === value) b.className = "on"; box.append(b); }); return box; };
   const sw = (label, on, fn, title) => h("label.sw", { title }, h("input", { type:"checkbox", role:"switch", checked:!!on, "aria-label":label ? null : title, onchange:e => fn && fn(e.target.checked) }), h("i"), label);
   const tick = (on, fn, name) => h("input.tick", { type:"checkbox", checked:!!on, "aria-label":name, onclick:e => e.stopPropagation(), onchange:e => fn && fn(e.target.checked) });
-  const input = (value, o = {}) => h((o.rows ? "textarea" : "input") + ".in" + (o.cls ? "." + o.cls : ""), { value:value || "", type:o.type, rows:o.rows, min:o.min, max:o.max, placeholder:o.hint, "aria-label":o.name || o.hint, oninput:e => o.on && o.on(e.target.value, e), onkeydown:e => { if (e.key === "Enter" && o.enter) o.enter(e.target.value); } });
+  const input = (value, o = {}) => h((o.rows ? "textarea" : "input") + ".in" + (o.cls ? "." + o.cls : ""), { type:o.type, rows:o.rows, min:o.min, max:o.max, value:value ?? "", placeholder:o.hint, "aria-label":o.name || o.hint, oninput:e => o.on && o.on(e.target.value, e), onkeydown:e => { if (e.key === "Enter" && o.enter) o.enter(e.target.value); } });
   const pick = (opts, value, fn, name) => h("select.in", { "aria-label":name, onchange:e => fn && fn(e.target.value) }, opts.map(o => { const x = h("option", o); if (o === value) x.selected = true; return x; }));
   const find = (hint, fn) => input("", { type:"search", hint, cls:"find", on:fn });
   const bar = p => h("div.bar", { role:"progressbar", "aria-valuenow":Math.round(p), "aria-valuemin":0, "aria-valuemax":100 }, h("i", { style:`width:${p}%` }));
@@ -49,14 +49,14 @@ const K = (() => {
     return h("div", jump, box);
   }
   function rangeOf([min, max, v, unit], name, fn) { const out = h("span.num.small", v + (unit || "")); return [h("input", { type:"range", min, max, value:v, "aria-label":name, oninput:e => { out.textContent = e.target.value + (unit || ""); fn && fn(+e.target.value); } }), out]; }
-  function table(cols, rows, o = {}) { return h("table.tbl", h("thead", h("tr", cols.map(c => h("th" + (c.r ? ".r" : ""), { style:c.w ? `width:${c.w}` : null }, typeof c === "string" ? c : c.t)))), h("tbody", rows.map((r, i) => h("tr", { ondblclick:() => o.open && o.open(i), oncontextmenu:e => { if (o.menu) menu(e, o.menu(i)); } }, r.map((c, j) => h("td" + (cols[j].r ? ".r" : ""), c)))))); }
+  function table(cols, rows, o = {}) { return h("table.tbl", h("thead", h("tr", cols.map(c => h("th" + (c.r ? ".r" : ""), { style:c.w ? `width:${c.w}` : null }, typeof c === "string" ? c : c.t)))), h("tbody", rows.map((r, i) => h("tr", { ondblclick:() => o.open && o.open(i), oncontextmenu:e => { if (o.menu) menu(e, o.menu(i)); } }, r.map((c, j) => h("td" + (cols[j] && cols[j].r ? ".r" : ""), c)))))); }
   const empty = (title, text, action) => h("div.empty", h("h2", title), h("p.soft", text), action);
 
   let back = null;
-  function trap(box, close) { box.addEventListener("keydown", e => { if (e.key === "Escape") { e.stopPropagation(); close(); } if (e.key !== "Tab") return; const f = [...box.querySelectorAll("button,input,select,textarea")].filter(x => !x.disabled); if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f.at(-1).focus(); } else if (!e.shiftKey && document.activeElement === f.at(-1)) { e.preventDefault(); f[0].focus(); } }); }
+  function trap(box, close) { box.addEventListener("keydown", e => { if (e.key === "Escape") { e.stopPropagation(); close(); } if (e.key !== "Tab") return; const f = [...box.querySelectorAll("button,input,select,textarea")].filter(x => !x.disabled); if (e.shiftKey && (document.activeElement === f[0] || document.activeElement === box)) { e.preventDefault(); f.at(-1).focus(); } else if (!e.shiftKey && document.activeElement === f.at(-1)) { e.preventDefault(); f[0].focus(); } }); }
   function dialog(title, body, buttons) {
     const from = document.activeElement, veil = h("div.veil"), close = () => { veil.remove(); if (from && from.isConnected) from.focus(); };
-    const box = h("div.dlg", { role:"dialog", "aria-modal":"true", "aria-label":title }, h("header", h("h2.grow", title), btn("", close, { icon:"x", name:"Close", kind:"quiet" })), h("div.in-dlg", body),
+    const box = h("div.dlg", { role:"dialog", tabindex:"-1", "aria-modal":"true", "aria-label":title }, h("header", h("h2.grow", title), btn("", close, { icon:"x", name:"Close", kind:"quiet" })), h("div.in-dlg", body),
       h("footer", (buttons || [["Close"]]).map(([t, fn, kind]) => btn(t, () => { if (!fn || fn() !== false) close(); }, { kind }))));
     veil.addEventListener("mousedown", e => { if (e.target === veil) close(); }); trap(box, close); veil.append(box); host().append(veil); (box.querySelector(".in-dlg input,.in-dlg textarea") || box.querySelector("footer button")).focus(); return close;
   }
@@ -87,7 +87,7 @@ const K = (() => {
     const ctx = { go, every, refresh:() => drawSide(), top:(title, ...tools) => h("header.top", h("h1", title), h("div.tools", tools)), page:(...k) => h("div.page", k), data:null, main:() => main };
     function go(id, data) { timers.forEach(clearInterval); timers = []; closeMenu(); now = id; ctx.data = data; drawSide(); main.replaceChildren(...[app.pages[id](ctx)].flat()); }
     main = h("main.main"); root.dataset.app = app.id; root.replaceChildren(side, main);
-    const onkey = e => { if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || document.querySelector(".veil,.menu")) return; const k = (e.ctrlKey ? "Ctrl+" : "") + (e.shiftKey && e.key.length === 1 ? "Shift+" : "") + (e.key.length === 1 ? e.key.toUpperCase() : e.key); const f = app.keys && app.keys[now] && app.keys[now][k]; if (f) { e.preventDefault(); f(ctx); } };
+    const onkey = e => { const at = e.target; if (e.altKey || e.metaKey || at.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(at.tagName) || document.querySelector(".veil,.menu")) return; if (/^(Enter| )$/.test(e.key) && /^(BUTTON|A|SUMMARY)$/.test(at.tagName) && !("keys" in at.dataset)) return; const k = (e.ctrlKey ? "Ctrl+" : "") + (e.shiftKey && e.key.length === 1 ? "Shift+" : "") + (e.key.length === 1 ? e.key.toUpperCase() : e.key); const f = app.keys && app.keys[now] && app.keys[now][k]; if (f) { e.preventDefault(); f(ctx); } };
     addEventListener("keydown", onkey); go(app.start || app.nav[0][1][0][0]); return { go, refresh:drawSide, end() { timers.forEach(clearInterval); removeEventListener("keydown", onkey); } };
   }
   return { h, fill, icon, art, btn, seg, sw, tick, input, pick, find, bar, field, settings, rangeOf, table, empty, dialog, menu, toast, copy, frame };

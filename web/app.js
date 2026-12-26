@@ -43,7 +43,7 @@ const shelf = ctx => {
     const list = onShelf(); if (!list.some(b => b.path === cur)) cur = list.length ? list[0].path : "";
     if (changed("shelf", [list, cur])) {
       const b = book(cur), keep = room.querySelector(".k-shelf"), at = keep ? keep.scrollLeft : 0;
-      fill(room, list.length ? h("div.k-shelf", list.map(x => h("button.k-spine" + (x.path === cur ? ".on" : ""), { type:"button", title:x.title, "aria-label":`${x.title}, ${x.fmt}`,
+      fill(room, list.length ? h("div.k-shelf", list.map(x => h("button.k-spine" + (x.path === cur ? ".on" : ""), { type:"button", "data-keys":true, title:x.title, "aria-label":`${x.title}, ${x.fmt}`,
           style:`--c:${colour(x.title)};width:${Math.round(36 + Math.min(40, x.mb * 1.5))}px;height:${236 + (x.title.length * 7) % 62}px`,
           onclick:() => select_(x.path), ondblclick:() => act("open", { path:x.path }), oncontextmenu:e => bookMenu(e, x) }, h("span.k-t", x.title), h("span.k-f", x.fmt), x.done && h("span.k-ok", icon("check")))))
         : empty(S.books.length ? "No book fits" : "The shelf is empty", S.books.length ? "Clear the search." : "Drop PDF, EPUB or MOBI files here, or add them.", S.books.length ? null : btn("Add books", () => act("add"), { kind:"main-b" })),

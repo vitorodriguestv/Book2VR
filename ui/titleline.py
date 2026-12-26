@@ -7,9 +7,8 @@ The title bar stays the one of Windows (drag, snap, double click). No event filt
 The master is Kit2VR/kit/titleline.py: change it there, then copy it to the apps.
 """
 import ctypes, sys
-from ctypes import wintypes as w
 from PySide6.QtCore import QObject, Qt, QTimer
-from PySide6.QtGui import QColor, QPalette, QWindow
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QWidget
 from shiboken6 import isValid
 
@@ -17,6 +16,7 @@ HEIGHT = 3
 F = Qt.WindowType
 WIN = sys.platform == "win32"
 if WIN:
+    from ctypes import wintypes as w         # Windows only: importing it elsewhere fails
     _u, _d = ctypes.WinDLL("user32"), ctypes.WinDLL("dwmapi")
     _u.SetWindowPos.argtypes = [w.HWND, w.HWND] + [ctypes.c_int] * 4 + [w.UINT]
     _d.DwmGetWindowAttribute.argtypes = [w.HWND, w.DWORD, ctypes.c_void_p, w.DWORD]
@@ -36,12 +36,15 @@ class _Line(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setMinimumSize(1, 1)
-        p = self.palette(); p.setColor(QPalette.ColorRole.Window, QColor(color)); self.setPalette(p); self.setAutoFillBackground(True)
+        self.color = QColor(color)
         self.winId(); self.windowHandle().setTransientParent(win)
         for s in (win.xChanged, win.yChanged, win.widthChanged, win.heightChanged, win.visibleChanged, win.windowStateChanged):
             s.connect(self.follow)
         self.late = QTimer(self); self.late.setSingleShot(True); self.late.setInterval(60); self.late.timeout.connect(self.place)
         self.follow()
+
+    def paintEvent(self, _):                    # painted by hand: a style sheet of the app cannot change the colour
+        QPainter(self).fillRect(self.rect(), self.color)
 
     def follow(self, *_):
         self.place(); self.late.start()          # once more when Windows has finished moving it
