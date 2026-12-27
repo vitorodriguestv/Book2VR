@@ -26,6 +26,7 @@ from . import errlog
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if paths.IS_WIN else 0
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
 
+NO_CHAPTERS = "No chapters to convert: none is chosen. Open Pick Chapters and tick at least one."
 _RAPID_OCR_LOCK = threading.Lock()
 _RAPID_OCR_INSTANCE = None
 _RAPID_OCR_IS_LATIN = False
@@ -605,13 +606,16 @@ def _extract_scanned_figures(pil_img, text_boxes, page_no, attach_dir):
                 continue
             fname = f"page_{page_no:03d}_fig_{fig_idx}.png"
             rgb.crop((x0, y0, x1, y1)).save(os.path.join(attach_dir, fname), "PNG")
-            figures.append({"y": y0, "file": fname})
+            figures.append({"y": y0, "x0": x0, "x1": x1, "file": fname})
         return figures
     except Exception:
         return []
 
 
 def _sort_lines_reading_order(lines, page_w):
+    """Lines in the order a person reads them. l["part"] changes where the reading jumps (next column, full-width line)."""
+    for l in lines:
+        l["part"] = 0
     if len(lines) < 6:
         lines.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
         return lines
@@ -626,9 +630,23 @@ def _sort_lines_reading_order(lines, page_w):
         left.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
         right.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
         crossing.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
-        top_cross = [l for l in crossing if l["y0"] < min(left[0]["y0"], right[0]["y0"])]
-        bot_cross = [l for l in crossing if l not in top_cross]
-        return top_cross + left + right + bot_cross
+        ordered, part = [], 0
+        for cross in crossing + [None]:          # a full-width line ends both columns above it
+            limit = cross["y0"] if cross else float("inf")
+            for column in (left, right):
+                part += 1
+                while column and column[0]["y0"] < limit:
+                    ordered.append(column.pop(0))
+                    ordered[-1]["part"] = part
+            if cross:
+                part += 1
+                cross["part"] = part
+                ordered.append(cross)
+        # full-width lines that follow each other are one block of text
+        for a, b in zip(ordered, ordered[1:]):
+            if a in crossing and b in crossing:
+                b["part"] = a["part"]
+        return ordered
     lines.sort(key=lambda l: (round(l["y0"] / 14.0), l["x0"]))
     return lines
 
@@ -673,7 +691,7 @@ def _ocr_page_with_rapidocr(page, page_no, attach_dir, opts, log):
 
         merged_lines = []
         for ln in ordered:
-            if merged_lines and abs(ln["y0"] - merged_lines[-1]["y0"]) <= max(ln["h"], merged_lines[-1]["h"]) * 0.6 and ln["x0"] >= merged_lines[-1]["x0"]:
+            if merged_lines and ln["part"] == merged_lines[-1]["part"] and abs(ln["y0"] - merged_lines[-1]["y0"]) <= max(ln["h"], merged_lines[-1]["h"]) * 0.6 and ln["x0"] >= merged_lines[-1]["x0"]:
                 merged_lines[-1]["text"] += " " + ln["text"]
                 merged_lines[-1]["x1"] = max(merged_lines[-1]["x1"], ln["x1"])
                 merged_lines[-1]["y1"] = max(merged_lines[-1]["y1"], ln["y1"])
@@ -684,9 +702,9 @@ def _ocr_page_with_rapidocr(page, page_no, attach_dir, opts, log):
         if opts.get("extract_images", True) and opts.get("extract_scanned_figures", True) and page_no > 1:
             figures = _extract_scanned_figures(raw_img, text_boxes, page_no, attach_dir)
 
-        elements, cur_para, prev_y1 = [], [], None
+        elements, cur_para, prev_y1, prev_part = [], [], None, None
         median_h = sorted(l["h"] for l in merged_lines)[len(merged_lines) // 2] if merged_lines else 20.0
-        para_start_y = 0.0
+        para_box = None                     # [x0, y0, x1] of the paragraph being read
 
         def _flush_para():
             if not cur_para:
@@ -694,22 +712,31 @@ def _ocr_page_with_rapidocr(page, page_no, attach_dir, opts, log):
             joined = "\n".join(cur_para)
             joined = re.sub(r"([A-Za-zÀ-ÖØ-öø-ÿ])-\n([a-zà-öø-ÿ])", r"\1\2", joined)
             joined = re.sub(r"\n", " ", joined)
-            elements.append((para_start_y, joined.strip()))
+            elements.append((para_box, joined.strip()))
             cur_para.clear()
 
         for ln in merged_lines:
-            if prev_y1 is not None and (ln["y0"] - prev_y1) > median_h * 0.95:
+            if prev_part is not None and ln["part"] != prev_part:
+                # next column: one paragraph only when the sentence plainly goes on
+                if not (cur_para and cur_para[-1].rstrip()[-1:] not in ".!?:;" and ln["text"][:1].islower()):
+                    _flush_para()
+            elif prev_y1 is not None and (ln["y0"] - prev_y1) > median_h * 0.95:
                 _flush_para()
             if not cur_para:
-                para_start_y = ln["y0"]
+                para_box = [ln["x0"], ln["y0"], ln["x1"]]
+            para_box[0], para_box[2] = min(para_box[0], ln["x0"]), max(para_box[2], ln["x1"])
             cur_para.append(ln["text"])
-            prev_y1 = ln["y1"]
+            prev_y1, prev_part = ln["y1"], ln["part"]
         _flush_para()
 
-        for fig in figures:
-            elements.append((fig["y"], f"![]({fig['file']})"))
+        for fig in figures:                 # before the first text under it in its own column; the text keeps its order
+            same = [i for i, (b, _) in enumerate(elements) if b and min(b[2], fig["x1"]) > max(b[0], fig["x0"])]
+            if same:
+                at = next((i for i in same if elements[i][0][1] > fig["y"]), same[-1] + 1)
+            else:
+                at = next((i for i, (b, _) in enumerate(elements) if b and b[1] > fig["y"]), len(elements))
+            elements.insert(at, ([fig["x0"], fig["y"], fig["x1"]], f"![]({fig['file']})"))
 
-        elements.sort(key=lambda e: e[0])
         md = "\n\n".join(txt for _, txt in elements if txt)
         eng_label = "RapidOCR Latin PP-OCRv5" if is_latin else "RapidOCR"
         return md.strip(), eng_label, avg_conf, None
@@ -933,6 +960,8 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
     ext = os.path.splitext(src_path)[1].lower()
     if ext not in (".pdf", ".epub", ".mobi", ".azw", ".azw3"):
         raise ValueError(f"Unsupported format: {ext}")
+    if selected_chapters is not None and not selected_chapters:
+        raise ValueError(NO_CHAPTERS)
     info = inspect_file(src_path)
     meta_ov = opts.get("meta_override") or {}
     for k in ("title", "author", "published"):
@@ -953,6 +982,7 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
             "manifest_path": "", "warnings": [note], "meta": info, "stats": {"format": info["format"], "output_files": 0}, "skipped": True,
             "detected_chapters": [],
         }
+    made_dir = not os.path.isdir(target_dir)
     os.makedirs(target_dir, exist_ok=True)
     attach_base = opts.get("attachments_folder", "attachments").strip() or "attachments"
     attach_rel = f"{attach_base}/{book_slug}" if not use_book_dir else attach_base
@@ -966,6 +996,7 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
             attach_rel = f"{base_rel} ({n})"
         own_attach = not os.path.isdir(os.path.join(target_dir, attach_rel))
     attach_abs = os.path.join(target_dir, attach_rel)
+    had_attach = os.path.isdir(attach_abs)
     if progress_cb:
         progress_cb(10, "Extracting content...")
     if ext == ".pdf":
@@ -1011,6 +1042,26 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
         meta, src_path, cover_rel_path=cover_rel,
         custom_yaml=opts.get("custom_yaml", ""), custom_tags=opts.get("custom_tags", ""),
     ) if opts.get("include_frontmatter", True) else ""
+    detected_chapters = postprocess.split_into_chapters(body, meta.get("title") or book_slug)
+    chapters = []
+    if selected_chapters is not None and detected_chapters:
+        chapters = postprocess.split_into_chapters(body, meta.get("title") or book_slug, selected_chapters=selected_chapters)
+        if not chapters:                                # never the whole book instead of none of it
+            if not had_attach:                          # only what this run made; folders others use are not empty
+                shutil.rmtree(attach_abs, ignore_errors=True)
+                for folder in [os.path.dirname(attach_abs)] + ([target_dir] if made_dir else []):
+                    if folder != target_dir or made_dir:
+                        try:
+                            os.rmdir(folder)                    # fails, rightly, when it is not empty
+                        except OSError as _e:
+                            errlog.log("core/engine.py:convert_document", _e)
+            raise ValueError(NO_CHAPTERS)
+    elif detected_chapters:
+        chapters = detected_chapters
+    elif selected_chapters is not None:
+        warnings.append("Chapters were picked, but fewer than 2 chapter headings were found; the whole book was saved.")
+    if selected_chapters is not None and chapters and not split:
+        body = postprocess.join_chapters(chapters, detected_chapters)
     toc = postprocess.build_toc(body, flavor=opts.get("flavor", "obsidian")) if opts.get("include_toc", True) else ""
 
     cover_embed = ""
@@ -1021,10 +1072,8 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
             cover_embed = f"![Cover]({cover_rel.replace(' ', '%20')})\n\n"
 
     final_single_md = frontmatter + cover_embed + toc + body
-    detected_chapters = postprocess.split_into_chapters(body, meta.get("title") or book_slug)
     written_files, skipped = [], False
     if split:
-        chapters = postprocess.split_into_chapters(body, meta.get("title") or book_slug, selected_chapters=selected_chapters)
         if chapters:
             index_path, skip_idx = postprocess.resolve_output_path(os.path.join(target_dir, f"00 - {book_slug} (Index).md"), policy)
             places = [postprocess.resolve_output_path(os.path.join(target_dir, ch["filename"]), policy) for ch in chapters]

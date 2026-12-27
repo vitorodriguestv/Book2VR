@@ -231,7 +231,7 @@ def auto_link_cross_references(md_text):
     def _link_ch(m):
         num = m.group(2)
         if num in ch_map:
-            return f"{m.group(1)}[[#{ch_map[num]}|{m.group(0).strip()}]]"
+            return f"{m.group(1)}[[#{ch_map[num]}|{m.group(0)[len(m.group(1)):]}]]"
         return m.group(0)
 
     if ch_map:
@@ -421,6 +421,18 @@ def split_into_chapters(md_text, book_title, selected_chapters=None):
                 filtered.append(ch)
         return filtered
     return chapters
+
+
+def join_chapters(chosen, all_chapters):
+    """The picked chapters as one text. A chapter given a new name gets it in its heading too."""
+    old = {c["index"]: c["title"] for c in all_chapters}
+    parts = []
+    for ch in chosen:
+        text = ch["content"]
+        if ch["index"] and ch["title"] != old.get(ch["index"]):
+            text = re.sub(r"\A(#+[ \t]+)[^\n]*", lambda m: m.group(1) + ch["title"], text)
+        parts.append(text)
+    return "\n".join(parts)
 
 
 def build_moc_index(book_title, frontmatter, chapters):

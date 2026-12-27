@@ -16,6 +16,7 @@ warnings.filterwarnings("ignore")
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 TMP = tempfile.mkdtemp(prefix="book2vr test-")          # a space on purpose
+os.environ["KIT_PREFS"] = TMP                           # the window's own settings file: never the real one
 from Book2VR.core import paths  # noqa: E402
 
 paths.CACHE = os.path.join(TMP, "cache")
@@ -467,6 +468,134 @@ def test_preview_convert_retry_close():
     d = db.AppDatabase()
     assert d.load_queue()[0]["status"] == "queued"
     d.close()
+
+
+def scanned(boxes):
+    """One scanned page whose reader "sees" these invented lines: (x0, y0, text, width)."""
+    import fitz
+    found = [([[x, y], [x + w, y], [x + w, y + 30], [x, y + 30]], t, 0.99) for x, y, t, w in boxes]
+    real, engine._get_rapidocr = engine._get_rapidocr, lambda log=None: (lambda img: (found, 0), True)
+    try:
+        with fitz.open() as doc:
+            md, _, _, err = engine._ocr_page_with_rapidocr(doc.new_page(), 1, os.path.join(TMP, "ocr"), {"ocr_preprocess": False}, lambda *_: None)
+    finally:
+        engine._get_rapidocr = real
+    assert err is None, err
+    return md.split("\n\n")
+
+
+def test_scanned_columns_are_read_one_after_the_other():
+    # the page is 1736 points of picture wide: left column at 100, right column at 950
+    boxes = []
+    for i, y in enumerate((300, 500, 700, 900)):
+        boxes += [(100, y, f"Left {i}.", 600), (950, y + 20, f"Right {i}.", 600)]
+    got = scanned(boxes)
+    assert got == [f"Left {i}." for i in range(4)] + [f"Right {i}." for i in range(4)], got
+    # a heading across the page splits it: both columns above, the heading, both columns below
+    boxes += [(200, 1100, "A wide heading", 1300)]
+    for i, y in enumerate((1300, 1500, 1700, 1900), start=4):
+        boxes += [(100, y, f"Left {i}.", 600), (950, y, f"Right {i}.", 600)]
+    got = scanned(boxes)
+    want = ([f"Left {i}." for i in range(4)] + [f"Right {i}." for i in range(4)] + ["A wide heading"]
+            + [f"Left {i}." for i in range(4, 8)] + [f"Right {i}." for i in range(4, 8)])
+    assert got == want, got
+    # a sentence that runs from the foot of one column to the top of the next stays one paragraph
+    boxes = [(100, y, t, 600) for y, t in ((300, "One."), (500, "Two."), (700, "Three."), (900, "The sentence goes"))]
+    boxes += [(950, y, t, 600) for y, t in ((300, "on over here."), (500, "Five."), (700, "Six."), (900, "Seven."))]
+    got = scanned(boxes)
+    assert got[3] == "The sentence goes on over here." and got[0] == "One." and got[-1] == "Seven.", got
+
+
+def test_page_reader_installs_the_pinned_version():
+    seen, state = [], {"there": False}
+
+    def pip(args, timeout):
+        seen.append(args)
+        state["there"] = True
+        return 0
+    real = updater._run_tool, updater.rapidocr_available
+    updater._run_tool, updater.rapidocr_available = pip, lambda: state["there"]
+    try:
+        assert updater.ensure_rapidocr(lambda m: None) is True
+    finally:
+        updater._run_tool, updater.rapidocr_available = real
+    assert {"--no-deps", "--ignore-requires-python", "rapidocr-onnxruntime==1.4.4"} <= set(seen[0]), seen
+    with open(os.path.join(paths.APP, "Setup.bat"), encoding="utf-8") as f:
+        assert "rapidocr-onnxruntime==1.4.4" in f.read()          # the two installers ask for the same one
+
+
+def test_pandoc_is_updated_when_there_is_a_new_one():
+    folder, asked, loaded = os.path.join(TMP, "pandoc bin"), [], []
+    os.makedirs(folder, exist_ok=True)
+    exe = os.path.join(folder, paths.exe("pandoc"))
+    with open(exe, "wb") as f:
+        f.write(b"old")
+
+    def release(url, *a, **k):
+        asked.append(url)
+        return {"tag_name": "9.9", "assets": [{"name": "pandoc-9.9-windows-x86_64.zip", "browser_download_url": "https://x.invalid/p.zip"}]}
+
+    def fetch(url, dest, *a, **k):
+        loaded.append(url)
+        with zipfile.ZipFile(dest, "w") as z:
+            z.writestr("pandoc-9.9/pandoc.exe", b"new")
+    real = paths.BIN, updater._get_json, updater.download
+    paths.BIN, updater._get_json, updater.download = folder, release, fetch
+    try:
+        s = {"pandoc_tag": "9.9"}
+        assert updater.ensure_pandoc(s, lambda m: None) is False and asked and not loaded      # same version: no download
+        asked.clear()
+        assert updater.ensure_pandoc({"update_check_mode": "manual"}, lambda m: None) is False and not asked
+        s = {"pandoc_tag": "9.8"}
+        assert updater.ensure_pandoc(s, lambda m: None) is True and s["pandoc_tag"] == "9.9" and loaded
+        assert read(exe) == "new"
+    finally:
+        paths.BIN, updater._get_json, updater.download = real
+
+
+def chapter_book(folder, chosen, **o):
+    """A book of invented chapters, converted with these chapters picked."""
+    text = "Opening words.\n\n# Alpha\n\nalpha text\n\n# Beta\n\nbeta text\n\n# Gamma\n\ngamma text\n"
+    real = engine._convert_epub
+    engine._convert_epub = lambda *a, **k: (text, {"title": "Chapters"}, {}, {"format": "EPUB"}, [])
+    try:
+        return engine.convert_document(make_epub(), os.path.join(TMP, folder), opts(extract_cover=False, **o), {},
+                                       log=lambda *_: None, selected_chapters=chosen)
+    finally:
+        engine._convert_epub = real
+
+
+def test_left_out_chapters_stay_out_of_a_one_file_book():
+    r = chapter_book("picked", [{"index": 1, "title": "Alpha"}, {"index": 3, "title": "Third one"}])
+    note = read(r["main_file"])
+    assert "alpha text" in note and "gamma text" in note and "# Third one" in note, note
+    assert not any(x in note for x in ("beta", "Beta", "Opening words", "# Gamma")), note
+    assert [c["index"] for c in r["detected_chapters"]] == [0, 1, 2, 3]          # the list to pick from stays whole
+    whole = read(chapter_book("not picked", None)["main_file"])
+    assert "Opening words" in whole and "beta text" in whole
+
+
+def test_no_chapters_chosen_is_refused():
+    for i, (chosen, split) in enumerate((([], False), ([], True), ([{"index": 9, "title": "gone"}], True), ([{"index": 9, "title": "gone"}], False))):
+        try:
+            chapter_book(f"none {i}", chosen, split_chapters=split)
+            raise AssertionError(f"converted anyway: {chosen} split={split}")
+        except ValueError as e:
+            assert "chapter" in str(e).lower(), e
+        left = [f for _, _, files in os.walk(os.path.join(TMP, f"none {i}")) for f in files if f.endswith(".md")]
+        assert not left, left
+
+
+def test_see_chapter_says_see_once():
+    md = "# Chapter 3: Markets\n\nPlease see Chapter 3 now, veja capítulo 3 depois.\n\n# Chapter 4: Other\n\ntext\n"
+    out = pp.auto_link_cross_references(md)
+    assert "Please see [[#Chapter 3: Markets|Chapter 3]] now, veja [[#Chapter 3: Markets|capítulo 3]] depois." in out, out
+
+
+def test_tests_never_read_the_real_window_settings():
+    from Book2VR.ui import kitprefs
+    used = kitprefs.Prefs(os.path.join(paths.APP, "data")).path
+    assert used.startswith(TMP), used
 
 
 if __name__ == "__main__":

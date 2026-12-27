@@ -19,6 +19,7 @@ from . import errlog
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if paths.IS_WIN else 0
 UA = {"User-Agent": "Book2VR-ToolManager/0.22"}
 
+RAPIDOCR_PACKAGE = "rapidocr-onnxruntime==1.4.4"      # the same as Setup.bat
 PANDOC_API = "https://api.github.com/repos/jgm/pandoc/releases/latest"
 CALIBRE_API = "https://api.github.com/repos/kovidgoyal/calibre/releases/latest"
 SUMATRA_DL_PAGE = "https://www.sumatrapdfreader.org/download-free-pdf-viewer"
@@ -214,10 +215,14 @@ def ensure_rapidocr(log, force=False):
             py_exe = cand
     log("Installing portable RapidOCR engine into local .venv...")
     try:
-        code = _run_tool([py_exe, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "rapidocr-onnxruntime"], 240)
+        # it says "Python below 3.13" but works on 3.14; what it needs comes from requirements.txt
+        code = _run_tool([py_exe, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                          "--no-deps", "--ignore-requires-python", RAPIDOCR_PACKAGE], 240)
+        importlib.invalidate_caches()
         if code == 0 and rapidocr_available():
             log("Portable RapidOCR engine ready.")
             return True
+        log(f"RapidOCR could not be installed (pip ended with code {code}). Run Setup.bat.")
     except Exception as e:
         _stop_if_closing()
         log(f"RapidOCR install note: {e}")
@@ -284,12 +289,12 @@ def ensure_pandoc(settings, log, progress=None, force=False):
             log("Pandoc not found on PATH.")
         return False
     missing = not os.path.isfile(exe)
-    if not (missing or force):
+    if not (missing or force) and settings.get("update_check_mode") == "manual":
         return False
     log("Checking latest Pandoc release...")
     rel = _get_json(PANDOC_API)
     tag = rel.get("tag_name", "")
-    if not missing and not force and tag and tag == settings.get("pandoc_tag"):
+    if not missing and not force and (not tag or tag == settings.get("pandoc_tag")):
         return False
     asset = next((a for a in rel.get("assets", []) if a.get("name", "").lower().endswith("windows-x86_64.zip")), None)
     if not asset:

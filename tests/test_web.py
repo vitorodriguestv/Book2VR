@@ -26,6 +26,7 @@ errlog.log = lambda where, e=None: ERRORS.append(f"{where}: {e}")
 w = ww.WebWindow(standalone=False)
 w.setWindowTitle("Book2VR test")
 assert w.db.db_path.startswith(tf.TMP)
+assert os.environ["KIT_PREFS"] == tf.TMP
 w.settings["output_dir"] = os.path.join(tf.TMP, "out")
 w.settings["output_presets"] = {"Books": w.settings["output_dir"]}
 w.settings["notify"] = False
