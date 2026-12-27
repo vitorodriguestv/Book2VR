@@ -38,6 +38,7 @@ h3 { font-size:16px; font-weight:700; }
 .nav.on { background:var(--fill); color:var(--on-fill); font-weight:700; }
 .nav .n { font-size:13px; color:var(--side-soft); font-variant-numeric:tabular-nums; } .nav.on .n { color:inherit; }
 .side .end { margin-top:auto; padding-top:14px; }
+@media not all and (max-width:1040px) { .side .nav.shut { display:none; } }   /* narrow window: no group names to open, so every page shows */
 .main { flex:1; display:flex; flex-direction:column; position:relative; }
 .top { display:flex; align-items:center; gap:10px 14px; flex-wrap:wrap; padding:20px 32px 14px; }
 .top .tools { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-left:auto; }

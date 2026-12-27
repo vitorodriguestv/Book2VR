@@ -6,6 +6,15 @@ before K.frame. The master is Kit2VR/kit/kitprefs.py: change it there, then copy
 import json, os
 from PySide6.QtCore import Property, QObject, Slot
 
+KEYS = ("width", "start", "closed")
+
+
+def good(key, value):
+    """The value if it is what the menu expects, else None: a damaged or odd one falls back to the normal one."""
+    if key == "width": return value if type(value) in (int, float) and 0 < value < 10000 else None
+    if key == "start": return value if isinstance(value, str) and value else None
+    return [t for t in value if isinstance(t, str)] if isinstance(value, list) else None
+
 
 class Prefs(QObject):
     def __init__(self, folder, parent=None):
@@ -15,16 +24,19 @@ class Prefs(QObject):
     def read(self):
         try:
             with open(self.path, encoding="utf-8") as f: d = json.load(f)
-            return d if isinstance(d, dict) else {}
-        except (OSError, ValueError): return {}
+            return {k: v for k in KEYS if (v := good(k, d.get(k))) is not None} if isinstance(d, dict) else {}
+        except (OSError, ValueError, RecursionError): return {}
 
     @Property(str, constant=True)
     def saved(self): return json.dumps(self.read())
 
     @Slot(str, str)
     def keep(self, key, value):
-        if key not in ("width", "start", "closed") or len(value) > 2000: return
-        d = self.read(); d[key] = json.loads(value); os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        if key not in KEYS or len(value) > 2000: return
+        try: value = good(key, json.loads(value))
+        except (ValueError, RecursionError): return
+        if value is None: return
+        d = self.read(); d[key] = value; os.makedirs(os.path.dirname(self.path), exist_ok=True)
         with open(self.path + ".new", "w", encoding="utf-8") as f: json.dump(d, f)
         os.replace(self.path + ".new", self.path)
 
