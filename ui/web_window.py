@@ -24,6 +24,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog
 
 from Book2VR.core import VERSION, db, engine, errlog, paths, updater
+from Book2VR.ui import kitprefs
 
 from . import main_window as mw
 from .settings_dialog import open_folder
@@ -210,7 +211,7 @@ class WebWindow(mw.MainWindow):
         self.page_.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
         self.bridge_web = Bridge(self)
         self.channel_web = QWebChannel(self.page_)
-        self.channel_web.registerObject("bridge", self.bridge_web)
+        self.channel_web.registerObject("bridge", self.bridge_web); kitprefs.start(self.channel_web, os.path.join(paths.APP, "data"))
         self.page_.setWebChannel(self.channel_web)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.view.load(QUrl.fromLocalFile(os.path.join(WEB_DIR, "index.html")))

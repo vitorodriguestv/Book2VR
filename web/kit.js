@@ -74,21 +74,39 @@ const K = (() => {
   const host = () => document.querySelector(".app") || document.body;
   const copy = async text => { try { await navigator.clipboard.writeText(text); toast("Copied"); } catch { toast("Could not copy. Select the text and press Ctrl+C."); } };
 
+  /* what the window remembers: K.prefs(channel.objects.kit) (kitprefs.py). Width of the menu, the page it opens on, the closed groups of the menu. */
+  let store = null, saved = {}, applyPrefs = null, opened = false;
+  const NORMAL = 236, width = w => Math.max(160, Math.min(480, Math.round(w)));
+  function keep(key, value) { saved[key] = value; if (store) store.keep(key, JSON.stringify(value)); }
+  function prefs(object) { store = object || null; try { saved = JSON.parse(store.saved) || {}; } catch { saved = {}; } if (applyPrefs) applyPrefs(); }
+
   /* the frame: app = { id, name, logo, nav:[["Section",[[id,label,icon,count]]]], pages:{ id:(ctx)=>nodes }, keys, log } */
   function frame(app, root) {
     let timers = [], now, main; const every = (ms, fn) => timers.push(setInterval(fn, ms));
     const count = c => typeof c === "function" ? c() : c;
     const side = h("nav.side", { "aria-label":"Menu" });
+    const places = app.nav.flatMap(([, rows]) => rows), first = places[0][0], normal = places.some(([id]) => id === app.start) ? app.start : first;
+    const shut = title => !!title && Array.isArray(saved.closed) && saved.closed.includes(title);
+    const startOn = (id, label) => { keep("start", id); toast("The app opens on: " + label); };
     const drawSide = () => side.replaceChildren(h("div.brand", h("img", { src:app.logo, alt:"" }), h("span.t", app.name)),
-      ...app.nav.flatMap(([title, rows]) => [title && h("div.sec", title), ...rows.map(([id, label, ic, c]) => h("button.nav" + (id === now ? ".on" : ""), { title:label, "aria-current":id === now ? "page" : null, onclick:() => go(id) }, icon(ic), h("span.t.grow.cut", label), count(c) > 0 && h("span.n", String(count(c)))))]).filter(Boolean),
-      h("div.end", h("button.nav", { title:"Activity log", onclick:log }, icon("log"), h("span.t.grow", "Activity log")), h("button.nav", { title:"Light or dark", onclick:() => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark"; app.onTheme && app.onTheme(r.dataset.theme); } }, icon("theme"), h("span.t.grow", "Light or dark"))));
+      ...app.nav.flatMap(([title, rows]) => [title && h("button.sec", { type:"button", "aria-expanded":String(!shut(title)), title:shut(title) ? "Open" : "Close", onclick:() => { keep("closed", shut(title) ? saved.closed.filter(t => t !== title) : [...(saved.closed || []), title]); drawSide(); } }, title), ...rows.filter(([id]) => !shut(title) || id === now).map(([id, label, ic, c]) => h("button.nav" + (id === now ? ".on" : ""), { title:label, "aria-current":id === now ? "page" : null, onclick:() => go(id), oncontextmenu:e => menu(e, [["Open the app on this page", () => startOn(id, label)]]) }, icon(ic), h("span.t.grow.cut", label), count(c) > 0 && h("span.n", String(count(c)))))]).filter(Boolean),
+      h("div.end", h("button.nav", { title:"Start page", onclick:e => menu(e, places.map(([id, label]) => [label, () => startOn(id, label), id === (saved.start || normal) ? "now" : ""])) }, icon("today"), h("span.t.grow", "Start page")), h("button.nav", { title:"Activity log", onclick:log }, icon("log"), h("span.t.grow", "Activity log")), h("button.nav", { title:"Light or dark", onclick:() => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark"; app.onTheme && app.onTheme(r.dataset.theme); } }, icon("theme"), h("span.t.grow", "Light or dark"))));
     function log() { if (app.showLog) return app.showLog(main); const old = main.querySelector(".log"); if (old) return old.remove(); const list = h("ol", (app.log || []).map(([t, x, c]) => h("li", h("time", t), h("span" + (c ? "." + c : ""), x))));
       main.append(h("div.log", h("header", h("h3.grow", "Activity log"), sw("Errors only", false, on => [...list.children].forEach(li => li.hidden = on && !li.querySelector(".bad"))), btn("Copy", () => copy(list.innerText), { kind:"quiet" }), btn("Clear", () => list.replaceChildren(), { kind:"quiet" }), btn("Open logs folder", () => toast("Folder opened"), { kind:"quiet" }), btn("", () => main.querySelector(".log").remove(), { icon:"x", name:"Close", kind:"quiet" })), list)); }
     const ctx = { go, every, refresh:() => drawSide(), top:(title, ...tools) => h("header.top", h("h1", title), h("div.tools", tools)), page:(...k) => h("div.page", k), data:null, main:() => main };
     function go(id, data) { timers.forEach(clearInterval); timers = []; closeMenu(); now = id; ctx.data = data; drawSide(); main.replaceChildren(...[app.pages[id](ctx)].flat()); }
-    main = h("main.main"); root.dataset.app = app.id; root.replaceChildren(side, main);
+    main = h("main.main"); root.dataset.app = app.id;
+    const setW = w => side.style.setProperty("--side-w", width(w) + "px"); let drag = false;
+    const stop = () => { if (!drag) return; drag = false; grip.classList.remove("on"); keep("width", side.offsetWidth); };
+    const grip = h("div.grip", { role:"separator", "aria-orientation":"vertical", "aria-label":"Width of the menu", title:"Drag to change the width. Double-click: normal width", tabindex:"0",
+      onpointerdown:e => { if (e.button) return; e.preventDefault(); drag = true; grip.setPointerCapture(e.pointerId); grip.classList.add("on"); }, onpointermove:e => { if (drag) setW(e.clientX - side.getBoundingClientRect().left); }, onpointerup:stop, onpointercancel:stop,
+      ondblclick:() => { setW(NORMAL); keep("width", NORMAL); }, onkeydown:e => { if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return; e.preventDefault(); e.stopPropagation(); setW(side.offsetWidth + (e.key === "ArrowRight" ? 16 : -16)); keep("width", side.offsetWidth); } });
+    root.replaceChildren(side, grip, main);
+    const wanted = () => places.some(([id]) => id === saved.start) ? saved.start : null;
     const onkey = e => { const at = e.target; if (e.altKey || e.metaKey || at.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(at.tagName) || document.querySelector(".veil,.menu")) return; if (/^(Enter| )$/.test(e.key) && /^(BUTTON|A|SUMMARY)$/.test(at.tagName) && !("keys" in at.dataset)) return; const k = (e.ctrlKey ? "Ctrl+" : "") + (e.shiftKey && e.key.length === 1 ? "Shift+" : "") + (e.key.length === 1 ? e.key.toUpperCase() : e.key); const f = app.keys && app.keys[now] && app.keys[now][k]; if (f) { e.preventDefault(); f(ctx); } };
-    addEventListener("keydown", onkey); go(app.start || app.nav[0][1][0][0]); return { go, refresh:drawSide, end() { timers.forEach(clearInterval); removeEventListener("keydown", onkey); } };
+    addEventListener("keydown", onkey); const begin = !opened && wanted() || app.start || first; opened = true; if (saved.width) setW(saved.width); go(begin);
+    applyPrefs = () => { if (saved.width) setW(saved.width); if (wanted() && now === normal && wanted() !== now) go(wanted()); else drawSide(); };
+    return { go, refresh:drawSide, end() { timers.forEach(clearInterval); removeEventListener("keydown", onkey); } };
   }
-  return { h, fill, icon, art, btn, seg, sw, tick, input, pick, find, bar, field, settings, rangeOf, table, empty, dialog, menu, toast, copy, frame };
+  return { h, fill, icon, art, btn, seg, sw, tick, input, pick, find, bar, field, settings, rangeOf, table, empty, dialog, menu, toast, copy, prefs, frame };
 })();

@@ -357,5 +357,5 @@ addEventListener("resize", () => S && placeReader());
 document.addEventListener("scroll", () => S && placeReader(), true);
 addEventListener("dragover", e => e.preventDefault()); addEventListener("drop", e => e.preventDefault());
 frame = K.frame(APP, document.getElementById("app"));
-new QWebChannel(qt.webChannelTransport, channel => { bridge = channel.objects.bridge; bridge.push.connect(receive); act("ready"); });
+new QWebChannel(qt.webChannelTransport, channel => { K.prefs(channel.objects.kit); bridge = channel.objects.bridge; bridge.push.connect(receive); act("ready"); });
 }
