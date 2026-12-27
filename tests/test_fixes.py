@@ -321,6 +321,65 @@ def test_split_book_keeps_its_pictures():
     assert pics == {p: open(os.path.join(a["attach_dir"], p), "rb").read() for p in os.listdir(a["attach_dir"])}
 
 
+def test_second_split_links_to_its_own_files():
+    src, out = make_epub(), os.path.join(TMP, "out split twice")
+    o = opts(extract_cover=False, split_chapters=True)
+    engine.convert_document(src, out, o, {}, log=lambda *_: None)
+    b = engine.convert_document(src, out, o, {}, log=lambda *_: None)
+    names = [os.path.splitext(os.path.basename(p))[0] for p in b["files"]]
+    assert all(n.endswith("(1)") for n in names), names
+    index, one, two = (read(p) for p in b["files"][:3])
+    assert f"[[{names[1]}|" in index and f"[[{names[0]}|Index]]" in one and f"[[{names[1]}|Previous]]" in two
+
+
+def test_picture_files_never_collide():
+    d = os.path.join(TMP, "optim"); os.makedirs(d)
+    for name, colour in (("fig.png", "red"), ("fig.gif.png", "green")):
+        open(os.path.join(d, name), "wb").write(png(colour))
+    Image.new("RGB", (120, 90), "blue").save(os.path.join(d, "fig.JPG"), "JPEG")
+    Image.new("RGBA", (120, 90), (0, 0, 0, 0)).save(os.path.join(d, "clear.png"))
+    m = engine._optimize_extracted_images(d, {n: n for n in os.listdir(d)}, {"image_format": "jpg"})
+    at = lambda n: Image.open(os.path.join(d, m[n])).convert("RGB").getpixel((5, 5))  # noqa: E731
+    assert at("fig.png")[0] > 200 and at("fig.JPG")[2] > 200 and at("clear.png")[0] > 200, m
+    before = open(os.path.join(d, "fig.JPG"), "rb").read()
+    engine._optimize_extracted_images(d, {}, {"image_format": "original", "image_max_width": 500})
+    assert open(os.path.join(d, "fig.JPG"), "rb").read() == before      # narrow enough: not saved again
+
+
+def test_tables_formulas_and_far_pictures():
+    t = pp.clean_markdown("| a | b |\n| --- | --- |\n| one<br>two | 3 |\n\nx<br>y\n\n$$\na \\\\\nb\n$$\n\nend\\\nnext\n", is_pdf=True)
+    assert "| one<br>two | 3 |" in t and "x\ny" in t and "a \\\\\nb" in t and "end\nnext" in t, t
+    out, used = pp.rewrite_images("![A](https://example.com/p/a.png) ![B](b.png)", {}, "att", {"flavor": "obsidian"})
+    assert "![A](https://example.com/p/a.png)" in out and "![[att/b.png]]" in out and len(used) == 1, out
+    assert 'title: "A \\\\ B"' in pp.build_frontmatter({"title": "A \\ B"}, "x.pdf")
+
+
+def test_pandoc_words_and_tool_check():
+    seen = {}
+    run, engine._run_cancellable = engine._run_cancellable, lambda cmd, **k: (seen.update(cmd=cmd), (0, b"", b""))[1]
+    try:
+        engine._run_pandoc(make_epub(), None, opts(extra_pandoc_args='--lua-filter=C:\\a\\b.lua --metadata "x=1 2"'), lambda *_: None)
+    finally:
+        engine._run_cancellable = run
+    assert seen["cmd"][-3:] == ["--lua-filter=C:\\a\\b.lua", "--metadata", "x=1 2"], seen
+    done, names, kept = [], ("ensure_pandoc", "ensure_sumatra", "ensure_rapidocr", "ensure_latin_ocr_models"), {}
+    updater.CANCEL.clear()
+    for n in names:
+        kept[n] = getattr(updater, n)
+        setattr(updater, n, lambda *a, _n=n, **k: done.append(_n))
+
+    def offline(*a, **k):
+        raise OSError("no internet")
+    updater.ensure_pandoc = offline
+    s = {}
+    try:
+        updater.ensure_all_tools(s, "eng", lambda *_: None)
+    finally:
+        for n in names:
+            setattr(updater, n, kept[n])
+    assert done == list(names[1:]) and not s
+
+
 def test_trim_finds_names_with_spaces():
     d = os.path.join(TMP, "trim"); os.makedirs(d)
     open(os.path.join(d, "fig 1.png"), "wb").write(png("red"))

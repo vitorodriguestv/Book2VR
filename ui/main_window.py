@@ -1129,6 +1129,8 @@ class MainWindow(QMainWindow):
             self._preview_tmp = None
             self._preview_page_cache = {}
             self._preview_cache_sig = sig
+        elif self._preview_tmp and not os.path.isdir(self._preview_tmp):     # "Clear previews" took its pictures
+            self._preview_tmp, self._preview_page_cache = None, {}
 
         self.prev_progress.setValue(5)
         self.prev_progress.setFormat("Generating Markdown Preview... %p%")
@@ -1331,8 +1333,12 @@ class MainWindow(QMainWindow):
         self.b_pause.setProperty("danger", paused)
         self.b_pause.style().unpolish(self.b_pause); self.b_pause.style().polish(self.b_pause)
 
+    def _unpause(self):
+        self.settings["queue_paused"] = False
+        self.db.save_settings(self.settings); self._update_pause_btn()
+
     def start_queue(self):
-        self.settings["queue_paused"] = False; self._update_pause_btn()
+        self._unpause()
         for it in self.items:
             if it["status"] == "cancelled": it["status"], it["msg"] = "queued", "Queued"
         self.schedule()
@@ -1360,7 +1366,7 @@ class MainWindow(QMainWindow):
             if it["status"] in ("error", "cancelled") and it["id"] not in self.workers:
                 it["status"], it["progress"], it["msg"], it["retries"] = "queued", 0, "Queued", 0; changed = True
         if changed:
-            self.settings["queue_paused"] = False; self._update_pause_btn(); self.schedule()
+            self._unpause(); self.schedule()
 
     def schedule(self):
         if self.settings.get("queue_paused", False):
@@ -1482,7 +1488,7 @@ class MainWindow(QMainWindow):
         for it in self._selected_q_items():
             if it["id"] not in self.workers:
                 it["status"], it["progress"], it["msg"], it["retries"] = "queued", 0, "Queued", 0
-        self.settings["queue_paused"] = False; self._update_pause_btn(); self.schedule()
+        self._unpause(); self.schedule()
 
     def q_remove(self):
         rem_ids = {it["id"] for it in self._selected_q_items() if it["id"] not in self.workers}
@@ -1508,7 +1514,7 @@ class MainWindow(QMainWindow):
         if not os.path.isfile(src_path): return
         opts = copy.deepcopy(base_opts or self.get_options()); opts["ocr_mode"] = "force"
         self.items.append(self.new_item(src_path, opts)); self.refresh_queue(); self.db.save_queue(self.items)
-        self.tabs.setCurrentWidget(self.t_queue); self.settings["queue_paused"] = False; self._update_pause_btn(); self.schedule()
+        self.tabs.setCurrentWidget(self.t_queue); self._unpause(); self.schedule()
 
     def _copy_claude_and_open(self, manifest_path, attach_dir):
         prompt = "For each image attached from this folder, write a concise 1-3 sentence visual description suitable for Obsidian search. Return a Markdown list matching each ![[...]] filename."
@@ -1547,7 +1553,7 @@ class MainWindow(QMainWindow):
                 self.items.append(self.new_item(h["path"], h.get("opts") or self.get_options())); added = True
         if added:
             self.refresh_queue(); self.db.save_queue(self.items); self.tabs.setCurrentWidget(self.t_queue)
-            self.settings["queue_paused"] = False; self._update_pause_btn(); self.schedule()
+            self._unpause(); self.schedule()
 
     def h_open_file(self):
         for h in self._selected_h_items():

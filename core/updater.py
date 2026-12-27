@@ -464,12 +464,20 @@ def preview_cache_stats():
 
 
 def ensure_all_tools(settings, langs, log, progress=None, force=False):
-    ensure_pandoc(settings, log, progress=progress, force=force)
-    ensure_sumatra(log, progress=progress, force=force)
-    ensure_rapidocr(log, force=force)
-    ensure_latin_ocr_models(log, progress=progress, force=force)
+    failed = False
+    for name, step in (("Pandoc", lambda: ensure_pandoc(settings, log, progress=progress, force=force)),
+                       ("SumatraPDF", lambda: ensure_sumatra(log, progress=progress, force=force)),
+                       ("RapidOCR", lambda: ensure_rapidocr(log, force=force)),
+                       ("OCR models", lambda: ensure_latin_ocr_models(log, progress=progress, force=force))):
+        try:                                            # one that cannot be reached does not hold up the others
+            step()
+        except Exception as e:
+            _stop_if_closing()
+            failed = True
+            log(f"{name} could not be checked: {e}")
     _stop_if_closing()
-    settings["tools_last_checked"] = time.time()
+    if not failed:
+        settings["tools_last_checked"] = time.time()
 
 
 def notify(title, message):

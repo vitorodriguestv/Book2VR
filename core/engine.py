@@ -265,7 +265,21 @@ def _optimize_extracted_images(attach_dir, image_map, opts):
     try:
         from PIL import Image
         renamed = {}
-        for fn in sorted(os.listdir(attach_dir)):
+        names = sorted(os.listdir(attach_dir))
+        taken = {n.lower() for n in names}
+
+        def _free(fn, ext):
+            """fig.png and fig.jpg both become a .webp: each keeps its own file."""
+            base = os.path.splitext(fn)[0]
+            if (base + ext).lower() == fn.lower():
+                return fn
+            cand, n = base + ext, 1
+            while cand.lower() in taken:
+                cand, n = f"{base}_{n}{ext}", n + 1
+            taken.add(cand.lower())
+            return cand
+
+        for fn in names:
             if not fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
                 continue
             src = os.path.join(attach_dir, fn)
@@ -274,25 +288,30 @@ def _optimize_extracted_images(attach_dir, image_map, opts):
                     out_im = im
                     if max_w > 0 and im.width > max_w:
                         new_h = max(1, int(round(im.height * (max_w / im.width))))
-                        out_im = im.resize((max_w, new_h), Image.Resampling.LANCZOS)
-                    base, _ = os.path.splitext(fn)
+                        if im.mode == "P":
+                            out_im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+                        out_im = out_im.resize((max_w, new_h), Image.Resampling.LANCZOS)
                     if fmt == "webp":
-                        dest_fn = base + ".webp"
+                        dest_fn = _free(fn, ".webp")
                         out_im.save(os.path.join(attach_dir, dest_fn), "WEBP", quality=quality)
                     elif fmt == "jpg":
-                        dest_fn = base + ".jpg"
+                        dest_fn = _free(fn, ".jpg")
+                        if out_im.mode in ("RGBA", "LA") or "transparency" in out_im.info:      # JPEG has none: white, not black
+                            rgba = out_im.convert("RGBA")
+                            out_im = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba)
                         out_im.convert("RGB").save(os.path.join(attach_dir, dest_fn), "JPEG", quality=quality, optimize=True)
                     else:
                         dest_fn = fn
-                        out_im.save(src)
+                        if out_im is not im:
+                            out_im.save(src, quality=quality)
                 if dest_fn != fn:
                     try:
                         os.remove(src)
                     except OSError as _e:
                         errlog.log("core/engine.py:_optimize_extracted_images", _e)
                     renamed[fn] = renamed[fn.lower()] = dest_fn
-            except Exception:
-                continue
+            except Exception as _e:
+                errlog.log("core/engine.py:_optimize_extracted_images", _e)
         if renamed:
             new_map = {k: renamed.get(v, renamed.get(v.lower(), v)) for k, v in image_map.items()}
             for old_n, new_n in renamed.items():
@@ -365,7 +384,9 @@ def _run_pandoc(input_file, media_dir, opts, log, input_format=None, resource_di
         cmd += [f"--extract-media={os.path.abspath(media_dir)}"]
     extra = (opts.get("extra_pandoc_args") or "").strip()
     if extra:
-        cmd += shlex.split(extra)
+        words = shlex.shlex(extra, posix=True, punctuation_chars=False)
+        words.whitespace_split, words.escape, words.commenters = True, "", ""       # C:\\folder keeps its backslashes
+        cmd += list(words)
     log("Running Pandoc...")
     rc, out, err = _run_cancellable(cmd, cwd=res_dir if os.path.isdir(res_dir) else None, env=child_env(), cancel_ev=cancel_ev)
     if rc != 0:
@@ -802,8 +823,7 @@ def _convert_pdf(src_path, opts, attach_dir, log, progress_cb=None, cancel_ev=No
         meta = {
             "title": (raw_meta.get("title") or "").strip() or os.path.splitext(os.path.basename(src_path))[0],
             "author": (raw_meta.get("author") or "").strip(),
-            "publisher": (raw_meta.get("producer") or "").strip(),
-        }
+        }                                               # "producer" is the program that made the PDF, not the publisher
         if raw_meta.get("creationDate"):
             m = re.search(r"(19|20)\d{2}", raw_meta["creationDate"])
             if m:
@@ -1007,18 +1027,22 @@ def convert_document(src_path, output_dir, opts, settings, log=print, progress_c
         chapters = postprocess.split_into_chapters(body, meta.get("title") or book_slug, selected_chapters=selected_chapters)
         if chapters:
             index_path, skip_idx = postprocess.resolve_output_path(os.path.join(target_dir, f"00 - {book_slug} (Index).md"), policy)
+            places = [postprocess.resolve_output_path(os.path.join(target_dir, ch["filename"]), policy) for ch in chapters]
+            for ch, (ch_path, _skip) in zip(chapters, places):      # "01 - Intro (1).md" when the first one is kept: the links say so too
+                ch["filename"] = os.path.basename(ch_path)
+            index_name = os.path.splitext(os.path.basename(index_path))[0]
             if not skip_idx:
                 with open(index_path, "w", encoding="utf-8") as f:
                     f.write(postprocess.build_moc_index(meta.get("title") or book_slug, frontmatter + cover_embed, chapters))
                 written_files.append(index_path)
             for i, ch in enumerate(chapters):
-                ch_path, skip_ch = postprocess.resolve_output_path(os.path.join(target_dir, ch["filename"]), policy)
+                ch_path, skip_ch = places[i]
                 if skip_ch:
                     continue
                 nav = []
                 if i > 0:
                     nav.append(f"← [[{os.path.splitext(chapters[i - 1]['filename'])[0]}|Previous]]")
-                nav.append(f"[[00 - {book_slug} (Index)|Index]]")
+                nav.append(f"[[{index_name}|Index]]")
                 if i + 1 < len(chapters):
                     nav.append(f"[[{os.path.splitext(chapters[i + 1]['filename'])[0]}|Next]] →")
                 nav_bar = " · ".join(nav)

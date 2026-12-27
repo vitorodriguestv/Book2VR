@@ -264,10 +264,11 @@ def clean_markdown(md_text, is_pdf=False, pdf_cleanup=True, obsidian_callouts=Tr
     text = md_text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u00a0", " ").replace("&nbsp;", " ").replace("\u200b", "").replace("\ufeff", "")
     text = PANDOC_FENCED_DIV_RE.sub("", text)
-    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = "\n".join(ln if re.match(r"\s*\|.*\|\s*$", ln) else re.sub(r"<br\s*/?>", "\n", ln, flags=re.I)       # a row of a table is one line
+                     for ln in text.split("\n"))
     text = HTML_WRAPPER_RE.sub("", text)
     text = PANDOC_ATTR_RE.sub("", text)
-    text = re.sub(r"\\\s*\n", "\n", text)
+    text = re.sub(r"(?<!\\)\\\s*\n", "\n", text)          # two of them end a line of a formula
     text = re.sub(r"\\(['\"-])", r"\1", text)
     text = GLUED_HEADING_RE.sub(r"\1 — ", text)
     text = "\n".join(ln.rstrip() for ln in text.splitlines())
@@ -307,6 +308,9 @@ def rewrite_images(md_text, image_map, rel_prefix, opts):
     def _format_embed(raw_target, caption):
         if not extract:
             return f"*[Image omitted: {caption}]*" if caption else ""
+        address = raw_target.strip("<>")
+        if re.match(r"(?:https?:)?//", address, re.I) and address not in image_map:      # it stays on the internet
+            return f"![{caption}]({raw_target})"
         final_name = _lookup_image(raw_target, image_map)
         rel_path = f"{rel_prefix}/{final_name}".replace("\\", "/").lstrip("/")
         referenced.append({"file": final_name, "rel_path": rel_path, "caption": caption})
@@ -337,7 +341,7 @@ def rewrite_images(md_text, image_map, rel_prefix, opts):
 
 def build_frontmatter(meta, source_path, cover_rel_path="", custom_yaml="", custom_tags=""):
     def _yaml_val(v):
-        s = str(v).replace('"', '\\"').replace("\n", " ").strip()
+        s = str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
         return f'"{s}"'
     lines = ["---"]
     fields = [
